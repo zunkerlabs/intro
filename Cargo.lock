@@ -6451,7 +6451,7 @@ dependencies = [
 [[package]]
 name = "zunker-client"
 version = "0.1.0"
-source = "git+https://github.com/zunkerlabs/post?rev=1b64f3379d2b77409191686aedd5e663ac6fd898#1b64f3379d2b77409191686aedd5e663ac6fd898"
+source = "git+https://github.com/zunkerlabs/post?rev=375fe2dca632376639c8b753803978fcf3237e84#375fe2dca632376639c8b753803978fcf3237e84"
 dependencies = [
  "arti-client",
  "getrandom 0.4.3",
@@ -6467,6 +6467,7 @@ dependencies = [
  "tracing",
  "zcash_keys",
  "zcash_protocol",
+ "zeroize",
  "zip321",
  "zunker-core",
  "zunker-wire",
@@ -6475,7 +6476,7 @@ dependencies = [
 [[package]]
 name = "zunker-core"
 version = "0.1.0"
-source = "git+https://github.com/zunkerlabs/post?rev=1b64f3379d2b77409191686aedd5e663ac6fd898#1b64f3379d2b77409191686aedd5e663ac6fd898"
+source = "git+https://github.com/zunkerlabs/post?rev=375fe2dca632376639c8b753803978fcf3237e84#375fe2dca632376639c8b753803978fcf3237e84"
 dependencies = [
  "blake2b_simd",
  "chacha20poly1305",
@@ -6495,7 +6496,7 @@ dependencies = [
 [[package]]
 name = "zunker-server"
 version = "0.1.0"
-source = "git+https://github.com/zunkerlabs/post?rev=1b64f3379d2b77409191686aedd5e663ac6fd898#1b64f3379d2b77409191686aedd5e663ac6fd898"
+source = "git+https://github.com/zunkerlabs/post?rev=375fe2dca632376639c8b753803978fcf3237e84#375fe2dca632376639c8b753803978fcf3237e84"
 dependencies = [
  "hex",
  "rusqlite",
@@ -6509,7 +6510,7 @@ dependencies = [
 [[package]]
 name = "zunker-wire"
 version = "0.1.0"
-source = "git+https://github.com/zunkerlabs/post?rev=1b64f3379d2b77409191686aedd5e663ac6fd898#1b64f3379d2b77409191686aedd5e663ac6fd898"
+source = "git+https://github.com/zunkerlabs/post?rev=375fe2dca632376639c8b753803978fcf3237e84#375fe2dca632376639c8b753803978fcf3237e84"
 dependencies = [
  "tokio",
  "zunker-core",

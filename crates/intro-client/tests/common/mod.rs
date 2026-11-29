@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use zunker_client::signed_list::{
     maintainers_to_json, signed_to_json, Draft, DraftServer, DRAFT_FORMAT,
 };
-use zunker_client::{OnionAddr, ServerList, Transport};
+use zunker_client::{LoopbackTransport, OnionAddr, ServerList};
 use zunker_core::signed_list::{MaintainerSet, SignedList, SigningKey};
 
 pub const ONIONS: [&str; 3] = [
@@ -105,5 +105,9 @@ pub fn client(running: &[&Running], list: ServerList) -> Client {
             (ONIONS[i].parse().unwrap(), r.addr)
         })
         .collect();
-    Client::new(Transport::insecure_loopback(map).unwrap(), list, POW_BITS)
+    Client::new(
+        Box::new(LoopbackTransport::new(map).unwrap()),
+        list,
+        POW_BITS,
+    )
 }

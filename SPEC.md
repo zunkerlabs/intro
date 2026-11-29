@@ -3,7 +3,7 @@
 **Status:** draft specification with a testnet prototype in this
 repository. It is not part of any ZIP. **Every cryptographic choice here
 needs human review.** Values marked *placeholder* stand in for parameters
-the Tachyon payment protocol has not fixed yet (§ 16).
+the Tachyon payment protocol has not fixed yet (§ 17).
 
 Requirement-by-requirement mapping to the Tachyon book and the
 shielded-protocol ZIP draft: [`docs/alignment.md`](docs/alignment.md).
@@ -42,7 +42,52 @@ Out of scope: note encryption, tags `tag_i` for `i > 0`, the memo and
 tachygram PIR databases, spendability, and witness construction. Those are
 the rest of the payment protocol (book, "Payment Protocol").
 
-## 2. Terms and roles
+## 2. Known limitations
+
+These are properties of v0 as specified, not bugs in the prototype. Each
+is worth weighing before relying on the service.
+
+**(a) A publicly posted handle lets operators read its entries.** The seal
+secret is part of the handle (§ 5). Sealing only keeps entries opaque to
+operators who do *not* have the handle. If Bob posts his handle publicly,
+any operator that obtains it can open every entry it stores or serves for
+Bob, learn each `ek`, compute `tag_0 = H(ek)`, and find each sender's
+first-contact transaction in the first-contact DB. It then recognizes on
+chain which first-contact payments went to Bob's handle, and when. It
+still learns nothing about amounts, and nothing about senders beyond
+timing. Candidate mitigations:
+
+- keep the seal secret out of the public handle;
+- an oblivious or PIR-style fetch, so operators never hold readable entries
+  and cannot tell which entry they handed out;
+- designated-verifier or ZK authenticity (below), so entries need not carry
+  anything an operator could open and reuse.
+
+**(b) Entry signatures are transferable proof that an address belongs to a
+handle.** Whoever holds a signed entry (the sender who fetched it, or an
+operator that knows the handle) can prove to anyone that `(pk, ek)` is
+Bob's. With `tag_0`, they can also prove that a given first-contact
+transaction went to Bob. Signatures never appear on chain, so chain data
+alone links nothing (§ 13). Candidate mitigations: designated-verifier
+signatures, which convince only the sender, or a zero-knowledge proof of
+correct derivation that leaves no reusable evidence (§ 16).
+
+**(c) Double-serving links two transactions.** A malicious operator that
+keeps a copy of an entry and serves it to a second sender gives both
+senders the same `ek`. Both first-contact transactions then carry the
+**same `tag_0`**, which any chain observer can link as payments to the
+same recipient. The recipient detects this only after both have paid
+(§ 12, § 15), and the on-chain linkage cannot be undone. Candidate
+mitigations:
+
+- an oblivious or PIR-style fetch with single-use entries the operator
+  cannot copy in readable form;
+- operator-signed fetch receipts, so double-serving is provable and
+  punishable;
+- spreading each recipient over several operators, which limits how much
+  of a recipient any one operator can affect.
+
+## 3. Terms and roles
 
 The book's terms are used exactly:
 
@@ -58,12 +103,12 @@ The book's terms are used exactly:
 Our own terms:
 
 - **Handle.** The recipient's long-term public identity: an Ed25519
-  verification key `vk` and a 32-byte seal secret (§ 4).
-- **Entry.** One signed address `(pk, ek, expiry)` (§ 6).
+  verification key `vk` and a 32-byte seal secret (§ 5).
+- **Entry.** One signed address `(pk, ek, expiry)` (§ 7).
 - **Sealed entry.** An entry encrypted under a key derived from the seal
-  secret (§ 8).
+  secret (§ 9).
 - **Operator.** Someone running an introduction server, listed in the
-  signed operator list (§ 11).
+  signed operator list (§ 12).
 
 Roles:
 
@@ -84,7 +129,7 @@ Bob ──Status(signed)──▶ operators: served indices, next_index
 Bob ──PIR(tag_0 = H(ek_i)) for handed-out i──▶ first-contact DB ──▶ Decaps(dk_i, c) = K
 ```
 
-## 3. Parameters
+## 4. Parameters
 
 | Name | Value |
 |---|---|
@@ -103,7 +148,7 @@ Bob ──PIR(tag_0 = H(ek_i)) for handed-out i──▶ first-contact DB ──
 
 All hashes are BLAKE2b with a 16-byte personalization. All of them are this
 prototype's own; `TAG0` and `PK_PLACEHOLDER` are placeholders for the
-payment protocol's values (§ 16).
+payment protocol's values (§ 17).
 
 | Personalization | Use |
 |---|---|
@@ -122,7 +167,7 @@ payment protocol's values (§ 16).
 | `TachyonIntro_PoW` | fetch proof of work |
 | `TachyonIntro_Sel` | operator selection |
 
-## 4. Handles
+## 5. Handles
 
 ```text
 handle_sk   = Ed25519 signing key with seed BLAKE2b-256("TachyonIntro_Hdl", root)
@@ -141,7 +186,7 @@ seal secret. A sender MUST reject a handle whose `vk` is not a valid
 Ed25519 point. The text encoding is a placeholder; a final one would use
 Bech32m with a network-specific prefix.
 
-## 5. Address derivation
+## 6. Address derivation
 
 ```text
 root         = BLAKE2b-512("TachyonIntroRoot", seed)                  seed: 32..252 bytes (ZIP 32)
@@ -155,19 +200,19 @@ addr_i       = (pk_i, ek_i)
 - **Index-based and deterministic.** This is the book's `idx_ek`. A wallet
   restored from the seed recomputes every `addr_i` and `dk_i`, so it knows
   which addresses may have been handed out: every `i` below the high-water
-  mark (§ 14).
+  mark (§ 15).
 - **Fresh per sender.** Distinct indices give independent `ek` and `pk`.
   Different indices are unlinkable to anyone who does not know `root`.
 - **One index, one address.** `pk_i` and `ek_i` share the index. The
   payment protocol MAY decouple them (the book notes `pk` can be refreshed
   independently), but a shared index keeps recovery to one counter.
 - **Indices are never reused.** An index whose upload failed, possibly
-  after partly succeeding, is burnt (§ 7).
+  after partly succeeding, is burnt (§ 8).
 
 Where `root` sits in the ZIP 32 hierarchy, and the real `(ak_i, nk_i)` path
-for `pk_i`, are wallet-standard questions (§ 16 Q2, Q3).
+for `pk_i`, are wallet-standard questions (§ 17 Q2, Q3).
 
-## 6. Batch entries
+## 7. Batch entries
 
 ```text
 msg   = "TachyonIntro_Ent" ‖ VERSION ‖ NETWORK ‖ handle_id ‖ pk ‖ ek ‖ I2LEOSP_32(expiry_hours)
@@ -179,7 +224,7 @@ entry = pk ‖ ek ‖ I2LEOSP_32(expiry_hours) ‖ sig
 NOT use the address. A sender MUST check all of the following before using
 an entry, and discard it otherwise:
 
-1. it opens under the handle's seal key (§ 8);
+1. it opens under the handle's seal key (§ 9);
 2. `sig` verifies **strictly** under the handle's `vk` over `msg`, with the
    handle's own `handle_id`;
 3. `now < expiry_hours`;
@@ -188,9 +233,9 @@ an entry, and discard it otherwise:
 Because the signature covers `handle_id`, `pk`, `ek` and expiry, an
 operator cannot substitute another address, splice `pk` from one entry with
 `ek` from another, move an entry to another handle, or extend its life.
-Operators can only withhold entries, or serve an entry twice (§ 11).
+Operators can only withhold entries, or serve an entry twice (§ 12).
 
-## 7. Upload
+## 8. Upload
 
 Bob uploads consecutive indices `first .. first+count` to an operator:
 
@@ -216,11 +261,11 @@ Entries are stored under `handle_id(vk)`, so nobody but the holder of
 `handle_sk` can add entries for a handle.
 
 **Placement.** Bob uploads to the first `R` reachable operators in his
-handle's ranking (§ 11), with **disjoint** index ranges, so no index is
-held by two operators. He records each range locally (§ 13). If an upload
+handle's ranking (§ 12), with **disjoint** index ranges, so no index is
+held by two operators. He records each range locally (§ 14). If an upload
 fails, its indices are burnt and the next operator in rank gets fresh ones.
 
-## 8. Sealing
+## 9. Sealing
 
 ```text
 seal_key = BLAKE2b-256("TachyonIntroSKey", seal_secret)
@@ -241,10 +286,10 @@ operators that do not know the handle.
   wallet re-seals after a restore.
 - **Limit.** The seal secret is part of the handle. If Bob publishes his
   handle openly, operators can read it too, and sealing then only stops
-  operators that do not look. § 12 discusses this; § 16 Q7 asks how handles
+  operators that do not look. § 13 discusses this; § 17 Q7 asks how handles
   should be distributed.
 
-## 9. Fetch and single serving
+## 10. Fetch and single serving
 
 ### Fetch
 
@@ -253,9 +298,9 @@ Fetch    = 0x02 ‖ VERSION ‖ handle_id ‖ I2LEOSP_32(hour) ‖ I2LEOSP_64(no
 Address  = 0x11 ‖ sealed
 ```
 
-Alice ranks the operators for `handle_id` (§ 11) and tries them in order.
-For each, she solves the proof of work (§ 10) from a random starting nonce,
-sends Fetch on a fresh Tor stream, and on Address runs the checks of § 6.
+Alice ranks the operators for `handle_id` (§ 12) and tries them in order.
+For each, she solves the proof of work (§ 11) from a random starting nonce,
+sends Fetch on a fresh Tor stream, and on Address runs the checks of § 7.
 She moves on to the next operator if:
 
 - the operator is unreachable;
@@ -277,15 +322,15 @@ blob is gone. Tested with 30 concurrent senders against 10 entries: exactly
 same database.
 
 An honest operator cannot double-serve. A malicious one can, by keeping a
-copy. § 11 covers detection.
+copy. § 12 covers detection.
 
-## 10. Denial of service
+## 11. Denial of service
 
 Two attacks matter:
 
 - **Exhaustion:** fetch every entry so real senders find none.
 - **Burning:** make Bob mint many indices, which raises his recovery cost
-  (§ 14).
+  (§ 15).
 
 Defenses:
 
@@ -307,7 +352,7 @@ Defenses:
 - **Optional payment gate.** Specified, not built. An operator MAY require
   a small shielded payment, or a prepaid token, per fetch or per handle.
   The book suggests "an upfront micropayment". Open design points are in
-  § 16 Q8: paying for a first contact needs an address of its own, and
+  § 17 Q8: paying for a first contact needs an address of its own, and
   must not link the payer.
 - **Order of checks.** Decode, then hour and PoW (cheap and stateless),
   then whether the handle is known, then record the nonce, then the rate
@@ -317,11 +362,11 @@ Defenses:
   answers Exhausted and the sender tries the next operator. Entries are
   never re-served to fill the gap. If every operator is exhausted, the
   fetch fails and the sender has to wait or use another channel.
-- **Refill.** Bob checks Status (§ 13) and uploads `count` new indices to
+- **Refill.** Bob checks Status (§ 14) and uploads `count` new indices to
   any operator below a low-water mark. `intro-cli refill` does this; a
   wallet would do it whenever it is online.
 
-## 11. Operators
+## 12. Operators
 
 **Operator set.** Operators are listed in a signed list in **Zunker Post's
 signed Server List format**: canonical encoding, t-of-n maintainer
@@ -350,16 +395,16 @@ the `R` can serve him.
 |---|---|---|
 | Down | Its entries are unavailable. | Senders fail over, and so does Bob's publish. Bob's Status fails and he uploads elsewhere. |
 | Withholding: refuses, claims Exhausted or UnknownHandle, or drops requests | Same as down, for some or all senders. | Senders fail over. Bob compares Status (`remaining > 0`) with his own test fetches through Tor (which cost one entry each). Persistent withholding is reported to maintainers. |
-| Forging or altering entries | None: senders reject them (§ 6). | Rejected and reported, as in the `authenticity_failure` test. |
+| Forging or altering entries | None: senders reject them (§ 7). | Rejected and reported, as in the `authenticity_failure` test. |
 | Serving an expired entry | None: senders reject it. | |
 | **Double-serving**: keeping a copy and serving it again | Two senders hold the same `ek`. Both first-contact transactions carry the **same `tag_0`**, so anyone can link those two transactions on chain as going to the same recipient. The two senders can also recognize each other's first contact. | Recovery or sync finds **two or more first-contact records under one `tag_0`** (`double_served`). The index identifies the operator, because ranges are disjoint. An index that has a hit but that no operator reports as served (`unreported`) also points at a lying or broken operator. Bob drops the operator and reports to maintainers, with the index range assignment and the two on-chain transactions as evidence. |
-| Linking requests | Limited to timing and per-handle volume (§ 12). | |
+| Linking requests | Limited to timing and per-handle volume (§ 13). | |
 
 Double-serving is detected only after both senders have paid. The on-chain
 linkage it causes cannot be undone. Operator-signed fetch receipts, which
-would make the evidence non-repudiable, are an open question (§ 16 Q10).
+would make the evidence non-repudiable, are an open question (§ 17 Q10).
 
-## 12. Privacy and linkability
+## 13. Privacy and linkability
 
 **Transport.** Every request goes over Tor, through Zunker Post's
 `Transport`, with one stream per request. Senders send nothing but
@@ -381,7 +426,7 @@ neither `ek` nor `pk`, so it cannot compute `tag_0` or find first contacts.
 `tag_0`, `c` and the memo, and its output commits to `pk`. No signature,
 `vk`, `handle_id` or seal output ever appears on chain. With distinct `pk`
 and `ek` per entry, two addresses of the same recipient are unlinkable on
-chain. The one exception is the double-serving case of § 11.
+chain. The one exception is the double-serving case of § 12.
 
 **Linkability through the signature.** The handle signature is what makes
 an address authentic, and it is also transferable evidence:
@@ -400,14 +445,14 @@ an address authentic, and it is also transferable evidence:
 
 Avoiding transferable evidence needs deniable or designated-verifier
 authentication, or a zero-knowledge proof that reveals nothing reusable.
-That is future work (§ 15).
+That is future work (§ 16).
 
 **If the handle is public**, an operator can open every entry it serves,
 learn `ek`, and look up `tag_0` in the first-contact DB. It then learns,
 per served address, whether and when the sender made first contact. It
 still learns nothing about amounts or the sender's identity. Recipients who
 care SHOULD share handles with the people who will pay them rather than
-post them publicly. § 16 Q7 asks whether the seal secret should be split
+post them publicly. § 17 Q7 asks whether the seal secret should be split
 from the public identity.
 
 **Quantum.** `ek` is ML-KEM, so note confidentiality is post-quantum. The
@@ -415,9 +460,9 @@ handle signature is Ed25519: a future quantum attacker could recover
 `handle_sk` from `vk`, then forge entries for future senders and upload
 under Bob's handle. Harvested entries reveal nothing more than they do
 today. A post-quantum signature (ML-DSA-44 is about 2.4 KB per signature;
-SLH-DSA is larger) would roughly double or triple entry size (§ 16 Q6).
+SLH-DSA is larger) would roughly double or triple entry size (§ 17 Q6).
 
-## 13. Refill and status
+## 14. Refill and status
 
 ```text
 Status   = 0x03 ‖ VERSION ‖ vk ‖ server_id ‖ I2LEOSP_32(issued_hours) ‖ sig
@@ -434,9 +479,9 @@ SHOULD refill whenever he is online, and before entries expire.
 
 Bob keeps a **local record** (`recipient-state.json` in the CLI) of
 `next_index` and each `(operator, first, count)`. Recovery does not need it
-(§ 14).
+(§ 15).
 
-## 14. Recovery
+## 15. Recovery
 
 A wallet restored from the mnemonic alone does the following:
 
@@ -444,7 +489,7 @@ A wallet restored from the mnemonic alone does the following:
    next_index, the value in the wallet-state ciphertext)`. The wallet-state
    ciphertext is the book's periodic on-chain backup of the minimal state.
    This spec asks for the intro high-water mark to be included in it
-   (§ 16 Q12).
+   (§ 17 Q12).
 2. **Served set.** It sends a Status request to every operator in the list
    and takes the union of served indices. Unreachable operators are
    reported: their served indices are unknown, but their indices are still
@@ -459,7 +504,7 @@ A wallet restored from the mnemonic alone does the following:
 |---|---|---|---|
 | 1 | yes | **channel** | `K = Decaps(dk_i, c)`; record `(idx_ek, blk_fc)`; continue stateful sync with `tag_j = H(K, j)` |
 | 0 | yes | **pending** | The sender has not paid yet. Keep querying until the entry expires (plus a grace period). |
-| ≥ 2 | any | **double-served** | Open every channel; flag the operator holding `i` (§ 11). |
+| ≥ 2 | any | **double-served** | Open every channel; flag the operator holding `i` (§ 12). |
 | ≥ 1 | no | **unreported** | Open the channel. The operator lost its records or lies, or the address went out of band. |
 | 0 | no | unused | Nothing. |
 
@@ -470,13 +515,13 @@ channel.
 **Cost.** Recovery takes one first-contact DB query per index up to
 `hw + gap`. Indices burnt by an exhaustion attacker raise this. Bounded
 batch sizes, rate limits and expiry keep it bounded. Batched PIR over many
-`tag_0`s would help (§ 16 Q9).
+`tag_0`s would help (§ 17 Q9).
 
 Tested end to end (`recovery_reconciliation`): five fetches, four first
 contacts, and one entry handed to a second sender. The restored wallet
 recovers every `K`, the pending index and the double-served index.
 
-## 15. Future work: zero-knowledge authenticity
+## 16. Future work: zero-knowledge authenticity
 
 The book allows the service to vouch for `ek` "via a signature or a ZKP".
 A ZK variant would replace the per-entry signature with a proof that `ek`
@@ -487,7 +532,7 @@ advantages:
 
 - **No transferable evidence.** A designated-verifier or
   zero-knowledge-of-index proof does not let the sender prove the link to
-  third parties (§ 12).
+  third parties (§ 13).
 - **Operators need no `vk`.** Uploads could be authorized by a separate
   key, unlinking the upload identity from the handle.
 - **Post-quantum authenticity**, with a hash-based proof system.
@@ -496,7 +541,7 @@ Costs: proving ML-KEM key generation in a circuit is heavy, and
 batch-membership proofs need a commitment scheme and per-entry openings.
 This is not specified in v0.
 
-## 16. Open questions for Valar and Tachyon
+## 17. Open questions for Valar and Tachyon
 
 1. **`H` in `tag_0 = H(ek)`.** Which hash and personalization? Is the input
    the full 1184-byte `ek`, or `H(addr)`, the PKI DB key? The service and
@@ -514,8 +559,8 @@ This is not specified in v0.
    the service carry first contact so that the PKI DB need not grow without
    bound?
 5. **Is the signature-based v0 acceptable?** Is transferable provenance
-   (§ 12) acceptable, or is a ZK or designated-verifier scheme required
-   (§ 15)?
+   (§ 13) acceptable, or is a ZK or designated-verifier scheme required
+   (§ 16)?
 6. **Post-quantum handle signatures.** ML-DSA-44 or SLH-DSA, and what entry
    size budget is acceptable?
 7. **Handles.** Format (Bech32m, prefix), and relation to the wallet's other
@@ -546,7 +591,7 @@ This is not specified in v0.
     Please confirm that nothing in the first-contact transaction format
     should carry service metadata, such as an operator hint.
 
-## 17. Wire format
+## 18. Wire format
 
 Each request and each response is one frame (`u32` little-endian length
 prefix, using Zunker Post's `zunker_wire::{read_frame, write_frame}`), on
@@ -580,7 +625,7 @@ Error     = 0x1f ‖ code u8
 Frames that are truncated, carry trailing bytes, or have an unknown
 version are refused.
 
-## 18. Test vectors
+## 19. Test vectors
 
 [`vectors/`](vectors) holds JSON vectors generated from the seed
 `00 01 … 1f`:
@@ -598,6 +643,23 @@ version are refused.
 fails on any difference. `INTRO_BLESS=1` rewrites them. All the
 BLAKE2b-derived values (`d`, `z`, `pk`, `tag_0`, seal secret, `handle_id`,
 seal key, PoW hash, nonces) were also checked independently with Python's
-`hashlib`. The Ed25519, ChaCha20-Poly1305 and ML-KEM outputs come from the
-RustCrypto and dalek crates only, and have not been cross-checked against a
-second implementation.
+`hashlib`.
+
+**Independent known-answer tests** (`cargo test -p intro-core --test kats`)
+run the primitives through the same crates and entry points the service
+uses, against official vectors stored in `crates/intro-core/tests/kat/`
+with their sources:
+
+- **ML-KEM-768**: NIST ACVP (usnistgov/ACVP-Server `gen-val/json-files`,
+  commit `15c0f3de`).
+  - `KeyGen_internal(d, z)`, the service's derivation path: `ek` and the
+    expanded `dk`, for 10 cases.
+  - Deterministic encapsulation: `c` and `K`, for 10 cases.
+  - Decapsulation, including implicit rejection, for 10 cases.
+  - The encapsulation-key check, for 10 cases. ACVP's invalid keys here
+    are wrong-length, so the FIPS 203 § 7.2 modulus check gets one extra
+    constructed case.
+- **Ed25519**: RFC 8032 § 7.1, all 5 Ed25519 tests: key derivation,
+  signatures and strict verification.
+- **ChaCha20-Poly1305**: RFC 8439 § 2.8.2 and Appendix A.5, encryption and
+  decryption.

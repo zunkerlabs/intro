@@ -10,6 +10,9 @@ address `(pk, ek)` from a batch the recipient uploaded in advance.
   [`docs/alignment.md`](docs/alignment.md)
 - **Test vectors:** [`vectors/`](vectors)
 
+> **Known limitations (SPEC § 2):** a publicly posted handle lets operators read its entries and recognise first-contact payments to it on chain; entry signatures are transferable proof that an address belongs to a handle; and an operator that double-serves an entry links two transactions on chain.
+> Candidate mitigations are designated-verifier or ZK authenticity, and oblivious (PIR-style) fetch.
+
 > **Status: testnet prototype.** Nothing here has been reviewed. Every
 > cryptographic choice is marked for human review, and some values are
 > placeholders for parameters the Tachyon payment protocol has not fixed
@@ -82,9 +85,8 @@ dependencies**, not copies:
   direct fallback;
 - `zunker_wire::{read_frame, write_frame}` and `zunker_server::Clock`.
 
-They are pinned to the `rendezvous-by-key` branch: zunkerlabs/post#37,
-which exposes the generic ranking, is stacked on #26, which adds the signed
-Server List. The pin moves to `main` once both merge.
+They are pinned to post `main` at `375fe2d`, the merge of
+zunkerlabs/post#37, which exposed the generic ranking.
 
 ## Layout
 
@@ -153,6 +155,15 @@ cargo test --workspace
   - `recovery_reconciliation`
 - **Vectors:** `cargo test -p intro-core --test vectors` checks
   `vectors/*.json`.
+- **Independent known-answer tests:** `cargo test -p intro-core --test kats`
+  runs the exact crates the service uses against official vectors:
+  - ML-KEM-768 against NIST ACVP (FIPS 203): key generation from `(d, z)`,
+    encapsulation, decapsulation with implicit rejection, and the
+    encapsulation-key check;
+  - Ed25519 against RFC 8032 § 7.1;
+  - ChaCha20-Poly1305 against RFC 8439 § 2.8.2 and A.5.
+
+  The vectors and their sources are in `crates/intro-core/tests/kat/`.
 
 ## License
 

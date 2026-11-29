@@ -85,7 +85,7 @@ pub struct Published {
 
 /// An introduction-service client.
 pub struct Client {
-    transport: Transport,
+    transport: Box<dyn Transport>,
     operators: ServerList,
     pow_bits: u32,
 }
@@ -93,7 +93,7 @@ pub struct Client {
 impl Client {
     /// A client reaching `operators` over `transport`, solving proofs of work
     /// of `pow_bits`. Spec: SPEC § Operators.
-    pub fn new(transport: Transport, operators: ServerList, pow_bits: u32) -> Self {
+    pub fn new(transport: Box<dyn Transport>, operators: ServerList, pow_bits: u32) -> Self {
         Client {
             transport,
             operators,

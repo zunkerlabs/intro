@@ -25,8 +25,8 @@ use zunker_client::client::{hours, now_secs};
 use zunker_client::signed_list::{
     maintainers_to_json, read_text, signed_to_json, write_atomic, Draft, DraftServer, DRAFT_FORMAT,
 };
-use zunker_client::transport::ArtiDirs;
-use zunker_client::{OnionAddr, Transport};
+use zunker_client::transport::{tor, ArtiDirs};
+use zunker_client::{ArtiTransport, LoopbackTransport, OnionAddr, SocksTransport, Transport};
 use zunker_core::signed_list::{MaintainerSet, SignedList, SigningKey};
 
 #[derive(Parser)]
@@ -278,12 +278,16 @@ async fn client(dir: &Path, net: &Net) -> Res<Client> {
             cache: dir.join("arti/cache"),
         };
         eprintln!("Connecting to Tor...");
-        match net.tor {
-            TorMode::Auto => Transport::tor(&dirs, net.socks).await,
-            TorMode::Arti => Transport::arti(&dirs).await,
-            TorMode::System => Transport::socks5(net.socks).await,
-        }
-        .map_err(|e| e.to_string())?
+        let t: Result<Box<dyn Transport>, _> = match net.tor {
+            TorMode::Auto => tor(&dirs, net.socks).await,
+            TorMode::Arti => ArtiTransport::bootstrap(&dirs)
+                .await
+                .map(|t| Box::new(t) as Box<dyn Transport>),
+            TorMode::System => SocksTransport::connect(net.socks)
+                .await
+                .map(|t| Box::new(t) as Box<dyn Transport>),
+        };
+        t.map_err(|e| e.to_string())?
     } else {
         eprintln!("warning: --insecure-loopback bypasses Tor (local testing only)");
         let map = net
@@ -296,7 +300,7 @@ async fn client(dir: &Path, net: &Net) -> Res<Client> {
                 Ok((o, a))
             })
             .collect::<Res<HashMap<_, _>>>()?;
-        Transport::insecure_loopback(map).map_err(|e| e.to_string())?
+        Box::new(LoopbackTransport::new(map).map_err(|e| e.to_string())?)
     };
     Ok(Client::new(transport, list, net.pow_bits))
 }

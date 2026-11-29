@@ -10,14 +10,13 @@ rust-version = "1.92"
 
 # Reused from Zunker Post (https://github.com/zunkerlabs/post) as git
 # dependencies, not copied: the signed Server List, rendezvous selection, the
-# Tor transport, wire framing and the server clock. Pinned to the
-# `rendezvous-by-key` branch (zunkerlabs/post#37, stacked on #26, which adds
-# the signed Server List) until both merge into main.
+# Tor transport, wire framing and the server clock. Pinned to post main at the
+# merge of zunkerlabs/post#37 (rendezvous ranking by an arbitrary key).
 [workspace.dependencies]
-zunker-core = { git = "https://github.com/zunkerlabs/post", rev = "1b64f3379d2b77409191686aedd5e663ac6fd898" }
-zunker-client = { git = "https://github.com/zunkerlabs/post", rev = "1b64f3379d2b77409191686aedd5e663ac6fd898" }
-zunker-server = { git = "https://github.com/zunkerlabs/post", rev = "1b64f3379d2b77409191686aedd5e663ac6fd898" }
-zunker-wire = { git = "https://github.com/zunkerlabs/post", rev = "1b64f3379d2b77409191686aedd5e663ac6fd898" }
+zunker-core = { git = "https://github.com/zunkerlabs/post", rev = "375fe2dca632376639c8b753803978fcf3237e84" }
+zunker-client = { git = "https://github.com/zunkerlabs/post", rev = "375fe2dca632376639c8b753803978fcf3237e84" }
+zunker-server = { git = "https://github.com/zunkerlabs/post", rev = "375fe2dca632376639c8b753803978fcf3237e84" }
+zunker-wire = { git = "https://github.com/zunkerlabs/post", rev = "375fe2dca632376639c8b753803978fcf3237e84" }
 intro-core = { path = "crates/intro-core" }
 intro-client = { path = "crates/intro-client" }
 intro-server = { path = "crates/intro-server" }
