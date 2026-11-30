@@ -16,7 +16,7 @@ mod epoch;
 mod rotation;
 mod split;
 
-pub use rotation::UsedHandle;
+pub use rotation::{SplitServed, UsedHandle};
 pub use split::{operator_keys, OperatorKeys, SplitFetchError, SplitFetched, SplitPublished};
 
 /// Seals the entry for an index (v0 or epoch-signed).

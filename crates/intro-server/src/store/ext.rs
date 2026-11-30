@@ -18,27 +18,27 @@ pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS split_handles (
     handle_id  BLOB PRIMARY KEY,
     vk         BLOB NOT NULL,
-    role       INTEGER NOT NULL,
-    next_index INTEGER NOT NULL
+    role       INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS split_shares (
     handle_id   BLOB NOT NULL,
-    idx         INTEGER NOT NULL,
+    slot        BLOB NOT NULL,
+    upload_seq  INTEGER NOT NULL,
     share       BLOB,
     peer_id     BLOB NOT NULL,
     peer_pubkey BLOB NOT NULL,
     served      INTEGER NOT NULL DEFAULT 0,
     served_seq  INTEGER,
     ticket      BLOB,
-    PRIMARY KEY (handle_id, idx)
+    PRIMARY KEY (handle_id, slot)
 );
-CREATE INDEX IF NOT EXISTS split_unserved ON split_shares (handle_id, served, idx);
+CREATE INDEX IF NOT EXISTS split_unserved ON split_shares (handle_id, served, upload_seq);
 CREATE TABLE IF NOT EXISTS split_conflicts (
     handle_id BLOB NOT NULL,
-    idx       INTEGER NOT NULL,
+    slot      BLOB NOT NULL,
     first     BLOB NOT NULL,
     second    BLOB NOT NULL,
-    PRIMARY KEY (handle_id, idx, second)
+    PRIMARY KEY (handle_id, slot, second)
 );
 CREATE TABLE IF NOT EXISTS epochs (
     handle_id BLOB NOT NULL,
@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS epochs (
 pub enum Redeem {
     /// The share, served for the first and only time.
     Share(Box<Share>),
-    /// The index was already redeemed, by this ticket. If it differs from
+    /// The slot was already redeemed, by this ticket. If it differs from
     /// the one presented, the pair is now stored as evidence.
     Used(Ticket),
 }
@@ -96,31 +96,19 @@ fn split_remaining(c: &Connection, hid: &[u8; 32]) -> Result<u32, ErrorCode> {
 }
 
 impl Store {
-    /// Stores a verified split upload. Append-only per handle, as in v0;
-    /// a handle keeps one role at an operator. Returns the unserved count.
-    /// SPEC § 20.
+    /// Stores a verified split upload. Append-only per slot: a slot this
+    /// operator has ever held for the handle, served or not, is refused
+    /// with SlotReused, and so is a slot repeated within the upload,
+    /// because a second share under one mask would leak `sealed ⊕ sealed'`.
+    /// The whole upload is then refused. A handle keeps one role at an
+    /// operator. Returns the unserved count. SPEC § 20.
     pub fn split_upload(&self, u: &SplitUpload, max_entries: u32) -> Result<u32, ErrorCode> {
         let hid = handle_id(&u.vk);
         let count = u32::try_from(u.shares.len()).map_err(internal)?;
-        let end = u
-            .first_index
-            .checked_add(count)
-            .ok_or(ErrorCode::BadRequest)?;
         let mut db = self.conn();
         let tx = db.transaction().map_err(internal)?;
         if role_in(&tx, &hid)?.is_some_and(|r| r != u.role) {
             return Err(ErrorCode::BadRequest);
-        }
-        let next: Option<u32> = tx
-            .query_row(
-                "SELECT next_index FROM split_handles WHERE handle_id = ?1",
-                params![&hid[..]],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(internal)?;
-        if next.is_some_and(|n| u.first_index < n) {
-            return Err(ErrorCode::IndexOverlap);
         }
         let total: u32 = tx
             .query_row(
@@ -133,24 +121,38 @@ impl Store {
             return Err(ErrorCode::TooMany);
         }
         tx.execute(
-            "INSERT INTO split_handles (handle_id, vk, role, next_index) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(handle_id) DO UPDATE SET next_index = ?4",
-            params![&hid[..], &u.vk[..], u.role as u8, end],
+            "INSERT OR IGNORE INTO split_handles (handle_id, vk, role) VALUES (?1, ?2, ?3)",
+            params![&hid[..], &u.vk[..], u.role as u8],
         )
         .map_err(internal)?;
-        for (k, s) in u.shares.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO split_shares (handle_id, idx, share, peer_id, peer_pubkey)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    &hid[..],
-                    u.first_index + k as u32,
-                    &s[..],
-                    &u.peer_id[..],
-                    &u.peer_pubkey[..]
-                ],
+        let mut seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(upload_seq), 0) FROM split_shares WHERE handle_id = ?1",
+                params![&hid[..]],
+                |r| r.get(0),
             )
             .map_err(internal)?;
+        for (slot, s) in &u.shares {
+            seq += 1;
+            let n = tx
+                .execute(
+                    "INSERT OR IGNORE INTO split_shares
+                     (handle_id, slot, upload_seq, share, peer_id, peer_pubkey)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        &hid[..],
+                        &slot[..],
+                        seq,
+                        &s[..],
+                        &u.peer_id[..],
+                        &u.peer_pubkey[..]
+                    ],
+                )
+                .map_err(internal)?;
+            if n != 1 {
+                // Dropping `tx` rolls the whole upload back.
+                return Err(ErrorCode::SlotReused);
+            }
         }
         let remaining = split_remaining(&tx, &hid)?;
         tx.commit().map_err(internal)?;
@@ -162,39 +164,40 @@ impl Store {
         role_in(&self.conn(), hid)
     }
 
-    /// Operator 1: serves the lowest unserved share, with the ticket
-    /// `issue(index, redeemer)` returns, atomically. The share is erased and
-    /// the ticket kept. SPEC § 20.
+    /// Operator 1: serves the oldest unserved share (upload order), with
+    /// the ticket `issue(slot, redeemer)` returns, atomically. The share is
+    /// erased and the ticket kept. SPEC § 20.
     pub fn split_take_first(
         &self,
         hid: &[u8; 32],
-        issue: impl FnOnce(u32, [u8; 32]) -> Ticket,
+        issue: impl FnOnce([u8; 32], [u8; 32]) -> Ticket,
     ) -> Result<(Box<Share>, Ticket), ErrorCode> {
         let mut db = self.conn();
         let tx = db.transaction().map_err(internal)?;
         if role_in(&tx, hid)? != Some(Role::First) {
             return Err(ErrorCode::UnknownHandle);
         }
-        let row: Option<(u32, Vec<u8>, Vec<u8>)> = tx
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
             .query_row(
-                "SELECT idx, share, peer_id FROM split_shares WHERE handle_id = ?1 AND served = 0
-                 ORDER BY idx LIMIT 1",
+                "SELECT slot, share, peer_id FROM split_shares WHERE handle_id = ?1 AND served = 0
+                 ORDER BY upload_seq LIMIT 1",
                 params![&hid[..]],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some((idx, share, peer)) = row else {
+        let Some((slot, share, peer)) = row else {
             return Err(ErrorCode::Exhausted);
         };
+        let slot: [u8; 32] = slot.try_into().map_err(internal)?;
         let peer: [u8; 32] = peer.try_into().map_err(internal)?;
-        let ticket = issue(idx, peer);
+        let ticket = issue(slot, peer);
         let seq = next_seq(&tx, hid)?;
         let changed = tx
             .execute(
                 "UPDATE split_shares SET served = 1, share = NULL, served_seq = ?3, ticket = ?4
-                 WHERE handle_id = ?1 AND idx = ?2 AND served = 0",
-                params![&hid[..], idx, seq, &ticket.to_bytes()[..]],
+                 WHERE handle_id = ?1 AND slot = ?2 AND served = 0",
+                params![&hid[..], &slot[..], seq, &ticket.to_bytes()[..]],
             )
             .map_err(internal)?;
         if changed != 1 {
@@ -205,9 +208,9 @@ impl Store {
         Ok((Box::new(share), ticket))
     }
 
-    /// Operator 2: serves the share for the ticket's index if the ticket
-    /// verifies under the issuer key the recipient registered and the index
-    /// is unredeemed. A redeemed index is never served again, even for the
+    /// Operator 2: serves the share for the ticket's slot if the ticket
+    /// verifies under the issuer key the recipient registered and the slot
+    /// is unredeemed. A redeemed slot is never served again, even for the
     /// same ticket; a different valid ticket is stored as evidence.
     /// SPEC § 20.
     pub fn split_redeem(&self, t: &Ticket) -> Result<Redeem, ErrorCode> {
@@ -221,8 +224,8 @@ impl Store {
         let row: Option<Row> = tx
             .query_row(
                 "SELECT share, peer_id, peer_pubkey, served, ticket FROM split_shares
-                 WHERE handle_id = ?1 AND idx = ?2",
-                params![&hid[..], t.index],
+                 WHERE handle_id = ?1 AND slot = ?2",
+                params![&hid[..], &t.slot[..]],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
@@ -238,11 +241,11 @@ impl Store {
             let earlier = ticket_of(earlier.ok_or(ErrorCode::Internal)?)?;
             if earlier != *t {
                 tx.execute(
-                    "INSERT OR IGNORE INTO split_conflicts (handle_id, idx, first, second)
+                    "INSERT OR IGNORE INTO split_conflicts (handle_id, slot, first, second)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![
                         &hid[..],
-                        t.index,
+                        &t.slot[..],
                         &earlier.to_bytes()[..],
                         &t.to_bytes()[..]
                     ],
@@ -255,8 +258,8 @@ impl Store {
         let seq = next_seq(&tx, &hid)?;
         tx.execute(
             "UPDATE split_shares SET served = 1, share = NULL, served_seq = ?3, ticket = ?4
-             WHERE handle_id = ?1 AND idx = ?2 AND served = 0",
-            params![&hid[..], t.index, seq, &t.to_bytes()[..]],
+             WHERE handle_id = ?1 AND slot = ?2 AND served = 0",
+            params![&hid[..], &t.slot[..], seq, &t.to_bytes()[..]],
         )
         .map_err(internal)?;
         tx.commit().map_err(internal)?;
@@ -274,28 +277,28 @@ impl Store {
         let Some(role) = role_in(&db, &hid)? else {
             return Err(ErrorCode::UnknownHandle);
         };
-        let next_index: u32 = db
+        let held: u32 = db
             .query_row(
-                "SELECT next_index FROM split_handles WHERE handle_id = ?1",
+                "SELECT COUNT(*) FROM split_shares WHERE handle_id = ?1",
                 params![&hid[..]],
                 |r| r.get(0),
             )
             .map_err(internal)?;
         let mut stmt = db
             .prepare(
-                "SELECT idx FROM split_shares WHERE handle_id = ?1 AND served = 1
+                "SELECT slot FROM split_shares WHERE handle_id = ?1 AND served = 1
                  ORDER BY served_seq",
             )
             .map_err(internal)?;
         let served = stmt
-            .query_map(params![&hid[..]], |r| r.get(0))
+            .query_map(params![&hid[..]], |r| r.get::<_, Vec<u8>>(0))
             .map_err(internal)?
-            .collect::<Result<Vec<u32>, _>>()
-            .map_err(internal)?;
+            .map(|r| r.map_err(internal)?.try_into().map_err(internal))
+            .collect::<Result<Vec<[u8; 32]>, ErrorCode>>()?;
         let mut stmt = db
             .prepare(
                 "SELECT first, second FROM split_conflicts WHERE handle_id = ?1
-                 ORDER BY idx, rowid",
+                 ORDER BY rowid",
             )
             .map_err(internal)?;
         let conflicts = stmt
@@ -313,7 +316,7 @@ impl Store {
             .collect::<Result<Vec<_>, ErrorCode>>()?;
         Ok(SplitStatusInfo {
             role,
-            next_index,
+            held,
             remaining: split_remaining(&db, &hid)?,
             served,
             conflicts,

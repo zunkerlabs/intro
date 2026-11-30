@@ -714,17 +714,49 @@ distributed to anyone without `root`. An operator that knows the public
 handle, and so the seal key, still cannot open its share: it needs the
 other operator's share as well.
 
-### Index coordination: tickets
+### Slots
+
+Operators never see indices. Each index's shares are stored under an
+opaque **slot**:
+
+```text
+slot_key = BLAKE2b-256("TachyonIntroSlKy", root)
+slot_i   = BLAKE2b-256("TachyonIntroSlot", slot_key ‖ I2LEOSP_32(i))
+```
+
+Uploads, tickets, status and evidence all carry slots, never indices. A
+slot is pseudorandom to anyone without `slot_key`, so a sender who sees a
+ticket learns nothing about how many addresses have been handed out, and
+operators cannot tell which of Bob's indices a share belongs to. Operator 1
+serves shares in **upload order**, so serving order still follows Bob's
+index order. Only the recipient maps slots back to indices: it recomputes
+`slot_i` for every index below its known high-water mark, then continues
+until every reported slot is found or `DEFAULT_SLOT_GAP` (4096) indices in
+a row match none (`IntroKeys::locate_slots`). Recovery (§ 15) is otherwise
+unchanged: it works on the indices the slots map to.
+
+**Masks are never reused.** Both operators MUST refuse a split upload that
+contains a slot they already hold for the handle, whether served or not,
+or a slot repeated within the upload. They answer SlotReused (error code
+12) and store nothing from that upload. The reason: two second shares
+under one mask, `sealed ⊕ mask` and `sealed' ⊕ mask`, XOR to
+`sealed ⊕ sealed'`, and the mask cancels out. Operator 2 would then hold
+two sealed entries XORed together, and with the public handle it could
+start to separate them. One share under one mask is a one-time pad; two are
+not. Slot uploads are therefore **append-only per slot**. A wallet that
+lost its state and re-uploads an index is refused, not silently accepted.
+
+### Coordination: tickets
 
 Without coordination, the two operators would each serve "the next
 unserved share", and a sender who fetched from operator 1 only would push
 the operators out of step. Every later sender would then get mismatched
-halves. Operator 1 therefore names the index, in a **ticket** signed under
+halves. Operator 1 therefore names the slot, in a **ticket** signed under
 its `operator_pubkey` from the signed Server List:
 
 ```text
-msg    = "TachyonIntro_Tkt" ‖ VERSION ‖ NETWORK ‖ issuer ‖ redeemer ‖ handle_id ‖ I2LEOSP_32(index) ‖ nonce[16]
-ticket = issuer[32] ‖ redeemer[32] ‖ handle_id[32] ‖ I2LEOSP_32(index) ‖ nonce[16] ‖ sig[64]      (180 bytes)
+msg    = "TachyonIntro_Tkt" ‖ VERSION ‖ NETWORK ‖ issuer ‖ redeemer ‖ handle_id ‖ slot[32] ‖ nonce[16]
+ticket = issuer[32] ‖ redeemer[32] ‖ handle_id[32] ‖ slot[32] ‖ nonce[16] ‖ sig[64]      (208 bytes)
 ```
 
 `issuer` is operator 1's `server_id` and `redeemer` is operator 2's.
@@ -736,15 +768,15 @@ ticket = issuer[32] ‖ redeemer[32] ‖ handle_id[32] ‖ I2LEOSP_32(index) ‖
    to them in order. `SplitFetch` carries the same proof of work as Fetch
    (§ 11), bound to that operator.
 2. The operator that is operator 1 for the handle runs the checks of § 11
-   in the same order. Then, in one transaction, it takes the lowest unserved
-   index, erases `share_1`, keeps the ticket, and answers `Share1`:
+   in the same order. Then, in one transaction, it takes the oldest unserved
+   slot (upload order), erases `share_1`, keeps the ticket, and answers `Share1`:
    `share_1 ‖ ticket`. An operator that is not operator 1 for the handle
    answers UnknownHandle, and Alice tries the next one.
 3. Alice sends `SplitRedeem(ticket)` to the operator named by `redeemer`.
-   Operator 2 MUST check that the ticket names it, that it holds `index`
+   Operator 2 MUST check that the ticket names it, that it holds `slot`
    for `handle_id`, that `issuer` is the peer the recipient registered for
-   that index, and that `sig` verifies strictly under the `peer_pubkey`
-   registered in the upload. It then serves `share_2` for that index **at
+   that slot, and that `sig` verifies strictly under the `peer_pubkey`
+   registered in the upload. It then serves `share_2` for that slot **at
    most once**, in one transaction, and keeps the ticket.
 4. Alice computes `sealed = share_1 ⊕ share_2` and runs the checks of § 7,
    or of § 21 for an epoch-signed entry.
@@ -752,23 +784,22 @@ ticket = issuer[32] ‖ redeemer[32] ‖ handle_id[32] ‖ I2LEOSP_32(index) ‖
 Operator 2 needs no proof of work, because every valid ticket already cost
 one at operator 1.
 
-**Redeemed index.** Operator 2 MUST NOT serve an index twice, **even for
+**Redeemed slot.** Operator 2 MUST NOT serve a slot twice, **even for
 the identical ticket**. Otherwise operator 1 could replay a sender's
 ticket and read that sender's entry without leaving evidence. It answers
 `TicketUsed(earlier_ticket)`. The cost is that a sender whose connection
 drops after operator 2 commits loses that entry.
 
 **Double-serve evidence.** If a ticket arrives for an already-redeemed
-index and it **differs** from the stored one, operator 2 MUST keep the
-pair. Two valid tickets from one issuer for one `(handle_id, index)` with
+slot and it **differs** from the stored one, operator 2 MUST keep the
+pair. Two valid tickets from one issuer for one `(handle_id, slot)` with
 different signed messages are **signed evidence** that operator 1 issued
-two tickets for one index, which it MUST NOT do. Anyone with the issuer's
+two tickets for one slot, which it MUST NOT do. Anyone with the issuer's
 `operator_pubkey` from the signed list can check them
 (`DoubleServeEvidence::verify`). Operator 2 returns stored evidence to the
 recipient in `SplitStatusOK`. Neither the recipient nor operator 2 can
 frame operator 1: they cannot forge its signature, and uploads are
-append-only per handle and operator, so one index never exists twice at
-operator 1. If a dishonest operator 1 reuses the *same* nonce for both
+append-only per slot, so one slot never holds two shares at operator 1. If a dishonest operator 1 reuses the *same* nonce for both
 senders, the second sender is still refused, so the double-serve is still
 prevented, but the conflict cannot be pinned on operator 1 rather than
 operator 2.
@@ -777,15 +808,15 @@ operator 2.
 
 | Who | Can | Cannot |
 |---|---|---|
-| Operator 1 alone (knows the public handle) | Read an entry by redeeming its own ticket. That burns the entry: no honest sender ever uses it, so there is no first contact to recognize. If it then serves the same index to a sender, that sender is refused and operator 2 holds evidence. Withhold, as in v0. | Read an entry that an honest sender uses. Hand two senders the same address. |
+| Operator 1 alone (knows the public handle) | Read an entry by redeeming its own ticket. That burns the entry: no honest sender ever uses it, so there is no first contact to recognize. If it then serves the same slot to a sender, that sender is refused and operator 2 holds evidence. Withhold, as in v0. | Read an entry that an honest sender uses. Hand two senders the same address. |
 | Operator 2 alone | Withhold, which burns the entries operator 1 has already served. | Read anything: it holds only `share_2`. Serve without a ticket. |
 | Both, colluding | Everything a v0 operator with a public handle can: read entries, double-serve. | Forge entries (§ 7). |
 
 **Griefing senders.** A sender that fetches `share_1` and never redeems
-burns one index per proof of work and rate-limit token, exactly like a v0
+burns one slot per proof of work and rate-limit token, exactly like a v0
 fetch (§ 11). It cannot get `share_2` without a ticket, cannot alter or
 forge a ticket, cannot redeem one twice, and cannot desynchronize the two
-operators, because operator 2 serves only the named index. Its activity
+operators, because operator 2 serves only the named slot. Its activity
 never creates evidence against operator 1. A late redemption of a genuine
 ticket still works, once.
 
@@ -805,12 +836,12 @@ operators are up:
 
 - if operator 1 is down, the pair serves nothing, and senders move on;
 - if operator 2 is down, every sender that reaches operator 1 burns one
-  index there before failing over.
+  slot there before failing over.
 
 With `P` pairs whose operators are each up with probability `p`, a sender
 succeeds with probability `1 − (1 − p²)^P`, against `1 − (1 − p)^R` for v0
 with `R` single operators. Recipients SHOULD use at least two pairs, and
-SHOULD watch `SplitStatus` at operator 1 for served indices that operator 2
+SHOULD watch `SplitStatus` at operator 1 for served slots that operator 2
 never redeemed (burnt by an outage or by griefing).
 
 ### Alternative: 2-of-3 Shamir
@@ -826,7 +857,7 @@ each share is 1312 bytes) across three operators:
   then depends on no two of three operators colluding, instead of on one
   named pair.
 - **Coordination.** It still needs tickets. The first operator to serve
-  issues a ticket redeemable at either of the other two. Each index must be
+  issues a ticket redeemable at either of the other two. Each slot must be
   served at most once *across* the other two, so they must share redemption
   state, or the ticket must name exactly one redeemer, in which case the
   third operator only adds availability for operator 1's role. Evidence
@@ -840,38 +871,42 @@ availability matters more than collusion resistance (open question 20.2).
 ### Recovery and receipts
 
 `SplitStatus` (signed by the handle key, bound to the operator and fresh,
-like § 14) returns the role, `next_index`, `remaining`, the served indices
-in order, and at operator 2 the stored evidence. The served indices use the
-same address index space as v0, so recovery (§ 15) takes the union of v0
-and split-mode served indices (`Client::split_served_everywhere`). The
-high-water mark covers both.
+like § 14) returns the role, `held` (shares ever uploaded), `remaining`,
+the served **slots** in serving order, and at operator 2 the stored
+evidence. The recipient maps the slots to indices (§ 20, Slots). Those
+indices share the address index space with v0, so recovery (§ 15) takes
+the union of v0 and split-mode served indices
+(`Client::split_served_everywhere`). Split mode contributes one past the
+highest served index to the high-water mark. Unserved split indices need
+no lookup: no sender holds them.
 
 **Fetch receipts** (issue #2, separate work) compose per share: each
 operator signs a receipt over the digest of the bytes *it* served (`share_1`
 or `share_2`), so the receipt format applies unchanged to `Share1` and
 `Share2`. Tickets and receipts are separate statements: a ticket proves
-issuance of an index, a receipt proves service to one fetch.
+issuance of a slot, a receipt proves service to one fetch.
 
 ### Wire
 
 Same framing as § 18. Requests `0x08–0x0b` and responses `0x18–0x1b`;
 `0x10` (Uploaded) and `0x1f` (Error) are shared with v0. Error codes are
-v0's.
+v0's, plus **12 SlotReused**: the upload repeats a slot already held, or a
+slot twice.
 
 ```text
 SplitUpload   = 0x08 ‖ version ‖ vk[32] ‖ server_id[32] ‖ role u8 ‖ peer_id[32] ‖ peer_pubkey[32]
-                ‖ first_index u32 ‖ issued_hours u32 ‖ count u16 ‖ share[count][1312] ‖ sig[64]
+                ‖ issued_hours u32 ‖ count u16 ‖ (slot[32] ‖ share[1312])[count] ‖ sig[64]
                 sig = Ed25519.Sign(handle_sk, "TachyonIntro_SpU" ‖ (SplitUpload up to sig))
 SplitFetch    = 0x09 ‖ version ‖ handle_id[32] ‖ hour u32 ‖ nonce u64           (PoW as § 11)
-SplitRedeem   = 0x0a ‖ version ‖ ticket[180]
+SplitRedeem   = 0x0a ‖ version ‖ ticket[208]
 SplitStatus   = 0x0b ‖ version ‖ vk[32] ‖ server_id[32] ‖ issued_hours u32 ‖ sig[64]
                 sig = Ed25519.Sign(handle_sk, "TachyonIntro_SpS" ‖ (SplitStatus up to sig))
 
-Share1        = 0x18 ‖ share[1312] ‖ ticket[180]
+Share1        = 0x18 ‖ share[1312] ‖ ticket[208]
 Share2        = 0x19 ‖ share[1312]
-TicketUsed    = 0x1a ‖ earlier_ticket[180]
-SplitStatusOK = 0x1b ‖ role u8 ‖ next_index u32 ‖ remaining u32 ‖ n u32 ‖ served[n] u32
-                ‖ m u16 ‖ (first_ticket[180] ‖ second_ticket[180])[m]
+TicketUsed    = 0x1a ‖ earlier_ticket[208]
+SplitStatusOK = 0x1b ‖ role u8 ‖ held u32 ‖ remaining u32 ‖ n u32 ‖ served_slot[n][32]
+                ‖ m u16 ‖ (first_ticket[208] ‖ second_ticket[208])[m]
 ```
 
 `role` is 1 for `share_1` and 2 for `share_2`. `peer_id` and `peer_pubkey`
@@ -883,7 +918,9 @@ refusals:
   role change: BadRequest;
 - a ticket not naming this operator, from an unregistered issuer, or with
   a bad signature: BadSignature;
-- a ticket for an index this operator does not hold: BadRequest;
+- a ticket for a slot this operator does not hold: BadRequest;
+- a slot already held, or repeated within the upload: SlotReused, and the
+  whole upload is refused;
 - `SplitFetch` at an operator that is not operator 1 for the handle, or
   `SplitRedeem` at one that is not operator 2: UnknownHandle.
 
@@ -894,6 +931,9 @@ Tested end to end in `crates/intro-client/tests/public_handles.rs`:
   not counted as evidence
 - `split_griefing_sender`
 - `split_one_operator_down`, with two pairs
+- `split_slot_reuse_refused`: at each operator, served and unserved slots
+  and a mixed batch are refused, and recovery maps served slots back to
+  indices
 
 Vectors: `vectors/public_handles.json` (`split`).
 
@@ -904,10 +944,10 @@ Vectors: `vectors/public_handles.json` (`split`).
   public handles wait for an oblivious fetch or ZK authenticity (§ 16)?
 - **20.2** XOR 2-of-2 or Shamir 2-of-3: which matters more for donation
   pages, availability or a single named collusion pair?
-- **20.3** Should the ticket carry the index? It tells a sender how many
-  addresses the pair has handed out. An opaque per-index slot identifier
-  derived from `root` would hide that, at the cost of more state at both
-  operators.
+- **20.3** Is mapping slots back to indices by search acceptable for
+  recovery (two BLAKE2b evaluations per index, bounded by the high-water
+  mark plus a gap of 4096), or should the wallet-state ciphertext carry the
+  split ranges?
 
 ## 21. Optional: epoch subkeys for deniability
 

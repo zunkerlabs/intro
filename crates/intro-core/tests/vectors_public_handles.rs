@@ -12,8 +12,8 @@ use intro_core::epoch::{
 };
 use intro_core::rotation::HANDLE_ROTATE;
 use intro_core::split::{
-    xor, DoubleServeEvidence, Role, Ticket, SPLIT_MASK, SPLIT_STATUS_SIG, SPLIT_UPLOAD_SIG,
-    TICKET_SIG,
+    xor, DoubleServeEvidence, Role, Ticket, SLOT, SLOT_KEY, SPLIT_MASK, SPLIT_STATUS_SIG,
+    SPLIT_UPLOAD_SIG, TICKET_SIG,
 };
 use intro_core::wire::Fetch;
 use intro_core::wire_ext::{
@@ -68,25 +68,32 @@ fn split() -> Value {
     assert_eq!(xor(&s1, &s2), sealed);
     let op = SigningKey::from_bytes(&OP1);
     let hid = k.handle().id();
-    let t1 = Ticket::sign(&op, SID1, SID2, hid, 0, [0xa1; 16]);
-    let t2 = Ticket::sign(&op, SID1, SID2, hid, 0, [0xa2; 16]);
+    let slot0 = k.slot(0);
+    let slots: Vec<Value> = [0u32, 1, 7]
+        .iter()
+        .map(|&i| json!({ "index": i, "slot": hex::encode(k.slot(i)) }))
+        .collect();
+    let t1 = Ticket::sign(&op, SID1, SID2, hid, slot0, [0xa1; 16]);
+    let t2 = Ticket::sign(&op, SID1, SID2, hid, slot0, [0xa2; 16]);
     let up2 = SplitUpload::sign(
         k.signing_key(),
         SID2,
         Role::Second,
         SID1,
         op.verifying_key().to_bytes(),
-        0,
         HOUR,
-        vec![s2],
+        vec![(slot0, s2)],
     );
     let status = SplitStatusRequest::sign(k.signing_key(), SID2, HOUR);
     json!({
         "personalizations": {
-            "mask": pers(SPLIT_MASK), "ticket": pers(TICKET_SIG),
+            "mask": pers(SPLIT_MASK), "slot_key": pers(SLOT_KEY), "slot": pers(SLOT),
+            "ticket": pers(TICKET_SIG),
             "split_upload": pers(SPLIT_UPLOAD_SIG), "split_status": pers(SPLIT_STATUS_SIG),
         },
         "index": 0,
+        "slot_key": hex::encode(k.slot_key()),
+        "slots": slots,
         "expiry_hours": expiry,
         "sealed": hex::encode(sealed),
         "share_1": hex::encode(s1),
@@ -113,7 +120,7 @@ fn split() -> Value {
             "share_2": hex::encode(ExtResponse::Share2(Box::new(s2)).encode()),
             "ticket_used": hex::encode(ExtResponse::TicketUsed(t1).encode()),
             "split_status_with_evidence": hex::encode(ExtResponse::SplitStatus(SplitStatusInfo {
-                role: Role::Second, next_index: 1, remaining: 0, served: vec![0],
+                role: Role::Second, held: 1, remaining: 0, served: vec![slot0],
                 conflicts: vec![DoubleServeEvidence { first: t1, second: t2 }],
             }).encode()),
         },

@@ -21,7 +21,7 @@ use intro_core::epoch::{
 use intro_core::kem::first_contact;
 use intro_core::recovery::{reconcile, FirstContact, FirstContactDb};
 use intro_core::rotation::{DEFAULT_HANDLE_GAP, DEFAULT_PROBE_INDICES};
-use intro_core::split::{DoubleServeEvidence, Ticket};
+use intro_core::split::{DoubleServeEvidence, Role, Ticket};
 use intro_core::wire::ErrorCode;
 use intro_core::{AddressEntry, EntryError, IntroKeys};
 use intro_server::{Config, ManualClock, Server, Store};
@@ -216,9 +216,12 @@ async fn split_honest_flow() {
     let op1 = net.entry(&ranked[0]);
     let (share, ticket) = c.split_fetch_first(&op1, &h.id(), NOW).await.unwrap();
     assert_eq!(
-        (ticket.issuer, ticket.redeemer, ticket.index),
-        (ranked[0], ranked[1], 0)
+        (ticket.issuer, ticket.redeemer, ticket.slot),
+        (ranked[0], ranked[1], bob.slot(0))
     );
+    // The slot is opaque: it reveals no index, and only Bob maps it back.
+    assert_ne!(&ticket.slot[..4], &0u32.to_le_bytes()[..]);
+    assert_eq!(bob.locate_slots(&[ticket.slot], 4, 16).0[&ticket.slot], 0);
     assert!(ticket.verify(&net.keys[&ranked[0]]));
     assert!(open_sealed(&h.seal_key(), &share).is_none());
     let f = c.split_redeem(&h, &share, &ticket, NOW).await.unwrap();
@@ -227,13 +230,13 @@ async fn split_honest_flow() {
     // The usual way.
     let f = c.fetch_split_address(&h, NOW).await.unwrap();
     assert_eq!(f.entry.entry.ek, bob.address(1).ek);
-    assert_eq!(f.ticket.index, 1);
+    assert_eq!(f.ticket.slot, bob.slot(1));
 
     for (id, role) in [(ranked[0], 1u8), (ranked[1], 2)] {
         let s = c.split_status(&bob, &net.entry(&id), NOW_H).await.unwrap();
         assert_eq!(s.role as u8, role);
-        assert_eq!(s.served, vec![0, 1]);
-        assert_eq!((s.next_index, s.remaining), (4, 2));
+        assert_eq!(s.served, vec![bob.slot(0), bob.slot(1)]);
+        assert_eq!((s.held, s.remaining), (4, 2));
         assert!(s.conflicts.is_empty());
     }
     // A split handle is not a v0 handle at these operators.
@@ -268,25 +271,25 @@ async fn split_double_serve_detected() {
     // Alice, honestly.
     let alice = c.fetch_split_address(&h, NOW).await.unwrap();
     let t1 = alice.ticket;
-    assert_eq!(t1.index, 0);
+    assert_eq!(t1.slot, bob.slot(0));
 
     // Operator 1 kept share_1 of index 0 and signs a second ticket.
     let share0 = bob.split_shares(0, &bob.sealed_entry(0, EXPIRY))[0];
-    let t2 = Ticket::sign(&op1_key, op1, op2, h.id(), 0, [0x22; 16]);
+    let t2 = Ticket::sign(&op1_key, op1, op2, h.id(), bob.slot(0), [0x22; 16]);
     match c.split_redeem(&h, &share0, &t2, NOW).await {
-        Err(SplitFetchError::TicketUsed { earlier }) => assert_eq!(earlier, t1),
+        Err(SplitFetchError::TicketUsed { earlier }) => assert_eq!(*earlier, t1),
         other => panic!("expected TicketUsed, got {:?}", other.err()),
     }
     // A replay of Alice's own ticket is refused, and is not evidence.
     match c.split_redeem(&h, &share0, &t1, NOW).await {
-        Err(SplitFetchError::TicketUsed { earlier }) => assert_eq!(earlier, t1),
+        Err(SplitFetchError::TicketUsed { earlier }) => assert_eq!(*earlier, t1),
         other => panic!("expected TicketUsed, got {:?}", other.err()),
     }
 
     // The other order: operator 1 redeems a ticket for index 1 itself
     // first, then serves index 1 to Dave with the ticket it signs for him.
     let share1 = bob.split_shares(1, &bob.sealed_entry(1, EXPIRY))[0];
-    let t3 = Ticket::sign(&op1_key, op1, op2, h.id(), 1, [0x33; 16]);
+    let t3 = Ticket::sign(&op1_key, op1, op2, h.id(), bob.slot(1), [0x33; 16]);
     let stolen = c.split_redeem(&h, &share1, &t3, NOW).await.unwrap();
     assert_eq!(stolen.entry.entry.ek, bob.address(1).ek);
     let e = c.fetch_split_address(&h, NOW).await.err().unwrap();
@@ -302,7 +305,7 @@ async fn split_double_serve_detected() {
         }
     );
     assert_eq!(s.conflicts[1].first, t3);
-    assert_eq!(s.conflicts[1].second.index, 1);
+    assert_eq!(s.conflicts[1].second.slot, bob.slot(1));
     let op1_pub = net.keys[&op1];
     for ev in &s.conflicts {
         assert!(ev.verify(&op1_pub));
@@ -310,7 +313,7 @@ async fn split_double_serve_detected() {
     }
     // Operator 1's own records claim each index was served once.
     let s1 = c.split_status(&bob, &net.entry(&op1), NOW_H).await.unwrap();
-    assert_eq!(s1.served, vec![0, 1]);
+    assert_eq!(s1.served, vec![bob.slot(0), bob.slot(1)]);
 }
 
 /// A griefing sender cannot burn entries faster than v0 allows, cannot
@@ -344,9 +347,16 @@ async fn split_griefing_sender() {
         Err(ClientError::Refused(ErrorCode::UnknownHandle))
     ));
     // A ticket signed by anyone but operator 1, or altered, is refused.
-    let forged = Ticket::sign(&op_key(3), op1.server_id, op2.server_id, h.id(), 3, [1; 16]);
+    let forged = Ticket::sign(
+        &op_key(3),
+        op1.server_id,
+        op2.server_id,
+        h.id(),
+        bob.slot(3),
+        [1; 16],
+    );
     let mut altered = t0;
-    altered.index = 4;
+    altered.slot = bob.slot(4);
     for t in [forged, altered] {
         assert!(matches!(
             c.split_redeem(&h, &share0, &t, NOW).await,
@@ -369,8 +379,9 @@ async fn split_griefing_sender() {
 
     let s1 = c.split_status(&bob, &op1, NOW_H).await.unwrap();
     let s2 = c.split_status(&bob, &op2, NOW_H).await.unwrap();
-    assert_eq!(s1.served, vec![0, 1, 2, 3]);
-    assert_eq!(s2.served, vec![3, 0]);
+    let slots = |v: &[u32]| v.iter().map(|i| bob.slot(*i)).collect::<Vec<_>>();
+    assert_eq!(s1.served, slots(&[0, 1, 2, 3]));
+    assert_eq!(s2.served, slots(&[3, 0]));
     // Indices 1 and 2 are burnt: served at operator 1, orphaned at 2.
     assert_eq!((s1.remaining, s2.remaining), (2, 4));
     assert!(
@@ -404,7 +415,7 @@ async fn split_one_operator_down() {
     let f = c.fetch_split_address(&h, NOW).await.unwrap();
     assert_eq!(f.entry.entry.ek, bob.address(3).ek);
     let s = c.split_status(&bob, &net.entry(&a1), NOW_H).await.unwrap();
-    assert_eq!(s.served, vec![0]);
+    assert_eq!(s.served, vec![bob.slot(0)]);
 
     // Pair B's operator 1 down as well: no pair is whole, no entry.
     net.stop(&b1);
@@ -414,6 +425,63 @@ async fn split_one_operator_down() {
     assert!(why[&a1].contains("operator 2"), "{}", why[&a1]);
     assert!(why[&b1].contains("transport"), "{}", why[&b1]);
     assert!(why[&p[1].second_op].contains("not operator 1"));
+}
+
+/// Masks are never reused: each operator of a pair refuses a second
+/// upload to a slot it already holds, served or not, with SlotReused, and
+/// the refused upload stores nothing. Fresh slots are still accepted.
+/// Recovery maps the served slots back to indices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_slot_reuse_refused() {
+    let net = Net::new("split-reuse", 2).await;
+    let c = net.client();
+    let bob = IntroKeys::from_seed(&BOB_SEED).unwrap();
+    let h = bob.handle();
+    let mut st = RecipientState::default();
+    let p = c
+        .publish_split(&bob, &mut st, &net.keys, 3, 1, EXPIRY, NOW_H)
+        .await
+        .unwrap();
+    let (a, b) = (p[0].first_op, p[0].second_op);
+    let (op1, op2) = (net.entry(&a), net.entry(&b));
+    c.fetch_split_address(&h, NOW).await.unwrap();
+    // A wallet that lost its state re-uploads indices 0..3 (slot 0 served,
+    // 1 and 2 not), with a different expiry so every share differs.
+    let seal = |j| bob.sealed_entry(j, EXPIRY + 1);
+    for (op, role, peer) in [
+        (&op1, Role::First, (b, net.keys[&b])),
+        (&op2, Role::Second, (a, net.keys[&a])),
+    ] {
+        for first in [0, 2] {
+            assert!(
+                matches!(
+                    c.upload_split_shares(&bob, op, role, peer, first, 1, &seal, NOW_H)
+                        .await,
+                    Err(ClientError::Refused(ErrorCode::SlotReused))
+                ),
+                "{role:?} accepted slot {first} twice"
+            );
+        }
+        // A batch with one reused slot is refused whole.
+        assert!(matches!(
+            c.upload_split_shares(&bob, op, role, peer, 2, 2, &seal, NOW_H)
+                .await,
+            Err(ClientError::Refused(ErrorCode::SlotReused))
+        ));
+        let s = c.split_status(&bob, op, NOW_H).await.unwrap();
+        assert_eq!((s.held, s.remaining), (3, 2));
+        // Fresh slots are fine.
+        assert!(c
+            .upload_split_shares(&bob, op, role, peer, 3, 1, &seal, NOW_H)
+            .await
+            .is_ok());
+    }
+    let f = c.fetch_split_address(&h, NOW).await.unwrap();
+    assert_eq!(f.entry.entry.ek, bob.address(1).ek);
+    let split = c.split_served_everywhere(&bob, 0, NOW_H).await;
+    assert!(split.known && split.unmatched.is_empty());
+    assert_eq!(split.served, [0, 1].into());
+    assert_eq!(split.high_water, 2);
 }
 
 /// Epoch subkeys, end to end: in-epoch, a sender verifies an entry signed

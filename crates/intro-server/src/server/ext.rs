@@ -78,8 +78,8 @@ impl Server {
         let key = self.operator_key()?.ok_or(ErrorCode::Internal)?;
         let mut nonce = [0u8; TICKET_NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Internal)?;
-        let (share, ticket) = self.store.split_take_first(&f.handle_id, |idx, peer| {
-            Ticket::sign(&key, self.server_id, peer, f.handle_id, idx, nonce)
+        let (share, ticket) = self.store.split_take_first(&f.handle_id, |slot, peer| {
+            Ticket::sign(&key, self.server_id, peer, f.handle_id, slot, nonce)
         })?;
         Ok(ExtResponse::Share1(share, ticket))
     }
@@ -184,7 +184,10 @@ mod tests {
 
     fn upload(k: &IntroKeys, role: Role, first: u32, peer: [u8; 32]) -> Vec<u8> {
         let shares = (first..first + 2)
-            .map(|i| k.split_shares(i, &k.sealed_entry(i, HOUR + 99))[role as usize - 1])
+            .map(|i| {
+                let share = k.split_shares(i, &k.sealed_entry(i, HOUR + 99))[role as usize - 1];
+                (k.slot(i), share)
+            })
             .collect();
         ExtRequest::SplitUpload(SplitUpload::sign(
             k.signing_key(),
@@ -192,7 +195,6 @@ mod tests {
             role,
             peer,
             [0x77; 32],
-            first,
             HOUR,
             shares,
         ))
@@ -200,7 +202,8 @@ mod tests {
     }
 
     /// Split uploads: role 1 needs an operator key; a handle keeps one role
-    /// per operator; the peer is another operator; append-only.
+    /// per operator; the peer is another operator; a slot is uploaded at
+    /// most once, so a mask is never reused.
     #[test]
     fn split_upload_rules() {
         let k = IntroKeys::from_seed(&[1u8; 32]).unwrap();
@@ -226,9 +229,31 @@ mod tests {
             s.handle_ext(&upload(&k, Role::Second, 2, [0xbb; 32])),
             ExtResponse::Error(ErrorCode::BadRequest)
         );
+        // Slot 1 is held already: the whole upload (slots 1, 2) is refused,
+        // so slot 2 stays free.
         assert_eq!(
             s.handle_ext(&upload(&k, Role::First, 1, [0xbb; 32])),
-            ExtResponse::Error(ErrorCode::IndexOverlap)
+            ExtResponse::Error(ErrorCode::SlotReused)
+        );
+        assert_eq!(
+            s.handle_ext(&upload(&k, Role::First, 2, [0xbb; 32])),
+            ExtResponse::Uploaded { remaining: 4 }
+        );
+        // A slot repeated within one upload.
+        let sealed = k.sealed_entry(9, HOUR + 99);
+        let dup = ExtRequest::SplitUpload(SplitUpload::sign(
+            k.signing_key(),
+            [0xaa; 32],
+            Role::First,
+            [0xbb; 32],
+            [0x77; 32],
+            HOUR,
+            vec![(k.slot(9), k.split_mask(9)), (k.slot(9), sealed)],
+        ))
+        .encode();
+        assert_eq!(
+            s.handle_ext(&dup),
+            ExtResponse::Error(ErrorCode::SlotReused)
         );
         // Operator 1 does not redeem tickets, and a ticket for another
         // operator is refused.
@@ -237,7 +262,7 @@ mod tests {
             [0xbb; 32],
             [0xaa; 32],
             k.handle().id(),
-            0,
+            k.slot(0),
             [0; 16],
         );
         assert_eq!(

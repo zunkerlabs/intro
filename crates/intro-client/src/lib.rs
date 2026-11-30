@@ -17,7 +17,8 @@ pub mod list;
 pub mod state;
 
 pub use client::{
-    operator_keys, OperatorKeys, SplitFetchError, SplitFetched, SplitPublished, UsedHandle,
+    operator_keys, OperatorKeys, SplitFetchError, SplitFetched, SplitPublished, SplitServed,
+    UsedHandle,
 };
 pub use client::{Client, ClientError, FetchError, Fetched};
 pub use state::{RecipientState, SplitRange};

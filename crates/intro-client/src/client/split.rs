@@ -59,12 +59,12 @@ pub struct SplitFetched {
 pub enum SplitFetchError {
     /// Operator 2 unreachable or refusing.
     Client(ClientError),
-    /// The index was already redeemed, by `earlier`. If `earlier` differs
+    /// The slot was already redeemed, by `earlier`. If `earlier` differs
     /// from the ticket presented, operator 2 now holds evidence that
-    /// operator 1 issued two tickets for one index.
+    /// operator 1 issued two tickets for one slot.
     TicketUsed {
         /// The ticket operator 2 honoured.
-        earlier: Ticket,
+        earlier: Box<Ticket>,
     },
     /// The ticket names an operator that is not in the list.
     UnknownRedeemer,
@@ -77,7 +77,7 @@ impl std::fmt::Display for SplitFetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SplitFetchError::Client(e) => write!(f, "operator 2: {e}"),
-            SplitFetchError::TicketUsed { .. } => f.write_str("ticket's index already redeemed"),
+            SplitFetchError::TicketUsed { .. } => f.write_str("ticket's slot already redeemed"),
             SplitFetchError::UnknownRedeemer => f.write_str("ticket names an unlisted operator"),
             SplitFetchError::Invalid(e) => write!(f, "invalid entry: {e}"),
         }
@@ -112,9 +112,12 @@ impl Client {
             .find(|e| &e.server_id == server_id)
     }
 
-    /// Uploads one role's shares of `first..first+count` to `op`, in chunks.
+    /// Uploads one role's shares of indices `first..first+count` to `op`,
+    /// in chunks, each under its slot. `peer` is the other operator's
+    /// `(server_id, operator_pubkey)`. An operator refuses a slot it has
+    /// held before (SlotReused), so a mask is never reused. SPEC § 20.
     #[allow(clippy::too_many_arguments)]
-    async fn upload_shares(
+    pub async fn upload_split_shares(
         &self,
         keys: &IntroKeys,
         op: &ServerEntry,
@@ -130,7 +133,12 @@ impl Client {
         while i < first + count {
             let n = (first + count - i).min(MAX_BATCH as u32);
             let shares = (i..i + n)
-                .map(|j| keys.split_shares(j, &seal(j))[role as usize - 1])
+                .map(|j| {
+                    (
+                        keys.slot(j),
+                        keys.split_shares(j, &seal(j))[role as usize - 1],
+                    )
+                })
                 .collect();
             let up = SplitUpload::sign(
                 keys.signing_key(),
@@ -138,7 +146,6 @@ impl Client {
                 role,
                 peer.0,
                 peer.1,
-                i,
                 now_hours,
                 shares,
             );
@@ -202,7 +209,7 @@ impl Client {
             state.next_index = first + count;
             let b_key = op_keys.get(&op.server_id).copied().unwrap_or([0; 32]);
             if let Err(e) = self
-                .upload_shares(
+                .upload_split_shares(
                     keys,
                     op,
                     Role::Second,
@@ -221,7 +228,7 @@ impl Client {
                 continue;
             }
             if let Err(e) = self
-                .upload_shares(
+                .upload_split_shares(
                     keys,
                     a,
                     Role::First,
@@ -325,7 +332,9 @@ impl Client {
         {
             ExtResponse::Share2(s) => s,
             ExtResponse::TicketUsed(earlier) => {
-                return Err(SplitFetchError::TicketUsed { earlier })
+                return Err(SplitFetchError::TicketUsed {
+                    earlier: Box::new(earlier),
+                })
             }
             _ => return Err(SplitFetchError::Client(ClientError::BadResponse)),
         };

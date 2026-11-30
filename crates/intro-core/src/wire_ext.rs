@@ -8,19 +8,19 @@
 //!
 //! ```text
 //! SplitUpload  = 0x08 ‖ version ‖ vk[32] ‖ server_id[32] ‖ role u8 ‖ peer_id[32] ‖ peer_pubkey[32]
-//!                ‖ first_index u32 ‖ issued_hours u32 ‖ count u16 ‖ share[count][1312] ‖ sig[64]
+//!                ‖ issued_hours u32 ‖ count u16 ‖ (slot[32] ‖ share[1312])[count] ‖ sig[64]
 //! SplitFetch   = 0x09 ‖ version ‖ handle_id[32] ‖ hour u32 ‖ nonce u64
-//! SplitRedeem  = 0x0a ‖ version ‖ ticket[180]
+//! SplitRedeem  = 0x0a ‖ version ‖ ticket[208]
 //! SplitStatus  = 0x0b ‖ version ‖ vk[32] ‖ server_id[32] ‖ issued_hours u32 ‖ sig[64]
 //! EpochPublish = 0x0c ‖ version ‖ vk[32] ‖ server_id[32] ‖ issued_hours u32 ‖ cert[100]
 //!                ‖ has_secret u8 ‖ [epoch_secret[32]] ‖ sig[64]
 //! EpochQuery   = 0x0d ‖ version ‖ handle_id[32]
 //!
 //! Uploaded       = 0x10 ‖ remaining u32
-//! Share1         = 0x18 ‖ share[1312] ‖ ticket[180]
+//! Share1         = 0x18 ‖ share[1312] ‖ ticket[208]
 //! Share2         = 0x19 ‖ share[1312]
-//! TicketUsed     = 0x1a ‖ earlier_ticket[180]
-//! SplitStatusOK  = 0x1b ‖ role u8 ‖ next_index u32 ‖ remaining u32 ‖ n u32 ‖ served[n] u32
+//! TicketUsed     = 0x1a ‖ earlier_ticket[208]
+//! SplitStatusOK  = 0x1b ‖ role u8 ‖ held u32 ‖ remaining u32 ‖ n u32 ‖ served_slot[n][32]
 //!                  ‖ m u16 ‖ (first_ticket ‖ second_ticket)[m]
 //! EpochInfo      = 0x1c ‖ n u16 ‖ (cert[100] ‖ released u8 ‖ [epoch_secret[32]])[n]
 //! EpochAccepted  = 0x1d ‖ released u8
@@ -38,7 +38,7 @@ use crate::wire::{ErrorCode, Fetch, MAX_SERVED_LISTED};
 
 /// Largest request frame of this module (a full SplitUpload).
 pub const MAX_EXT_REQUEST_LEN: usize =
-    2 + 32 + 32 + 1 + 32 + 32 + 4 + 4 + 2 + MAX_BATCH * SEALED_LEN + SIG_LEN;
+    2 + 32 + 32 + 1 + 32 + 32 + 4 + 2 + MAX_BATCH * (32 + SEALED_LEN) + SIG_LEN;
 /// Most double-serve conflicts a SplitStatusOK lists.
 pub const MAX_CONFLICTS_LISTED: usize = 1024;
 
@@ -63,12 +63,11 @@ pub struct SplitUpload {
     /// The other operator's `operator_pubkey`, as the recipient read it from
     /// the signed Server List. Operator 2 checks tickets against it.
     pub peer_pubkey: [u8; 32],
-    /// Index of the first share.
-    pub first_index: u32,
     /// When it was signed, in hours.
     pub issued_hours: u32,
-    /// The shares.
-    pub shares: Vec<Share>,
+    /// `(slot, share)` pairs, served in this order. Slots are opaque to the
+    /// operator (SPEC § 20).
+    pub shares: Vec<([u8; 32], Share)>,
     /// Signature under `vk`.
     pub sig: [u8; SIG_LEN],
 }
@@ -127,13 +126,13 @@ pub enum ExtRequest {
 pub struct SplitStatusInfo {
     /// The share this operator holds.
     pub role: Role,
-    /// One past the highest index uploaded here.
-    pub next_index: u32,
+    /// Shares ever uploaded here for the handle.
+    pub held: u32,
     /// Shares not yet served.
     pub remaining: u32,
-    /// Indices served, in serving order (the most recent
-    /// [`MAX_SERVED_LISTED`]).
-    pub served: Vec<u32>,
+    /// Slots served, in serving order (the most recent
+    /// [`MAX_SERVED_LISTED`]). The recipient maps them to indices.
+    pub served: Vec<[u8; 32]>,
     /// Double-serve evidence operator 2 collected (empty at operator 1).
     pub conflicts: Vec<DoubleServeEvidence>,
 }
@@ -150,7 +149,7 @@ pub enum ExtResponse {
     Share1(Box<Share>, Ticket),
     /// Operator 2's share.
     Share2(Box<Share>),
-    /// The ticket's index was already redeemed, with the ticket that
+    /// The ticket's slot was already redeemed, with the ticket that
     /// redeemed it. If it differs from the one presented, operator 2 keeps
     /// both as evidence.
     TicketUsed(Ticket),
@@ -221,9 +220,8 @@ impl SplitUpload {
         role: Role,
         peer_id: [u8; 32],
         peer_pubkey: [u8; 32],
-        first_index: u32,
         issued_hours: u32,
-        shares: Vec<Share>,
+        shares: Vec<([u8; 32], Share)>,
     ) -> Self {
         let mut u = SplitUpload {
             vk: key.verifying_key().to_bytes(),
@@ -231,7 +229,6 @@ impl SplitUpload {
             role,
             peer_id,
             peer_pubkey,
-            first_index,
             issued_hours,
             shares,
             sig: [0u8; SIG_LEN],
@@ -241,7 +238,7 @@ impl SplitUpload {
     }
 
     fn body(&self) -> Vec<u8> {
-        let mut m = Vec::with_capacity(150 + self.shares.len() * SEALED_LEN);
+        let mut m = Vec::with_capacity(150 + self.shares.len() * (32 + SEALED_LEN));
         m.push(0x08);
         m.push(VERSION);
         m.extend_from_slice(&self.vk);
@@ -249,10 +246,10 @@ impl SplitUpload {
         m.push(self.role as u8);
         m.extend_from_slice(&self.peer_id);
         m.extend_from_slice(&self.peer_pubkey);
-        m.extend_from_slice(&self.first_index.to_le_bytes());
         m.extend_from_slice(&self.issued_hours.to_le_bytes());
         m.extend_from_slice(&(self.shares.len() as u16).to_le_bytes());
-        for s in &self.shares {
+        for (slot, s) in &self.shares {
+            m.extend_from_slice(slot);
             m.extend_from_slice(s);
         }
         m
@@ -393,7 +390,6 @@ impl ExtRequest {
                 let role = Role::from_byte(r.u8()?)?;
                 let peer_id = r.arr()?;
                 let peer_pubkey = r.arr()?;
-                let first_index = r.u32()?;
                 let issued_hours = r.u32()?;
                 let count = r.u16()? as usize;
                 if count == 0 || count > MAX_BATCH {
@@ -401,7 +397,8 @@ impl ExtRequest {
                 }
                 let mut shares = Vec::with_capacity(count);
                 for _ in 0..count {
-                    shares.push(r.arr::<SEALED_LEN>()?);
+                    let slot = r.arr::<32>()?;
+                    shares.push((slot, r.arr::<SEALED_LEN>()?));
                 }
                 ExtRequest::SplitUpload(SplitUpload {
                     vk,
@@ -409,7 +406,6 @@ impl ExtRequest {
                     role,
                     peer_id,
                     peer_pubkey,
-                    first_index,
                     issued_hours,
                     shares,
                     sig: r.arr()?,
@@ -480,12 +476,12 @@ impl ExtResponse {
             }
             ExtResponse::SplitStatus(s) => {
                 let mut m = vec![0x1b, s.role as u8];
-                m.extend_from_slice(&s.next_index.to_le_bytes());
+                m.extend_from_slice(&s.held.to_le_bytes());
                 m.extend_from_slice(&s.remaining.to_le_bytes());
                 let listed = &s.served[s.served.len().saturating_sub(MAX_SERVED_LISTED)..];
                 m.extend_from_slice(&(listed.len() as u32).to_le_bytes());
-                for i in listed {
-                    m.extend_from_slice(&i.to_le_bytes());
+                for slot in listed {
+                    m.extend_from_slice(slot);
                 }
                 let conflicts =
                     &s.conflicts[s.conflicts.len().saturating_sub(MAX_CONFLICTS_LISTED)..];
@@ -532,7 +528,7 @@ impl ExtResponse {
             0x1a => ExtResponse::TicketUsed(r.ticket()?),
             0x1b => {
                 let role = Role::from_byte(r.u8()?)?;
-                let next_index = r.u32()?;
+                let held = r.u32()?;
                 let remaining = r.u32()?;
                 let n = r.u32()? as usize;
                 if n > MAX_SERVED_LISTED {
@@ -540,7 +536,7 @@ impl ExtResponse {
                 }
                 let mut served = Vec::with_capacity(n);
                 for _ in 0..n {
-                    served.push(r.u32()?);
+                    served.push(r.arr::<32>()?);
                 }
                 let m = r.u16()? as usize;
                 if m > MAX_CONFLICTS_LISTED {
@@ -555,7 +551,7 @@ impl ExtResponse {
                 }
                 ExtResponse::SplitStatus(SplitStatusInfo {
                     role,
-                    next_index,
+                    held,
                     remaining,
                     served,
                     conflicts,
@@ -610,13 +606,12 @@ mod tests {
             Role::Second,
             [6; 32],
             [7; 32],
-            0,
             77,
-            vec![s2, s2],
+            vec![(k.slot(0), s2), (k.slot(1), s2)],
         );
         assert!(up.verify());
         let enc = ExtRequest::SplitUpload(up.clone()).encode();
-        assert_eq!(enc.len(), MAX_EXT_REQUEST_LEN - 254 * SEALED_LEN);
+        assert_eq!(enc.len(), MAX_EXT_REQUEST_LEN - 254 * (32 + SEALED_LEN));
         assert_eq!(
             ExtRequest::decode(&enc),
             Some(ExtRequest::SplitUpload(up.clone()))
@@ -626,8 +621,8 @@ mod tests {
             |u: &mut SplitUpload| u.role = Role::First,
             |u: &mut SplitUpload| u.peer_id[0] ^= 1,
             |u: &mut SplitUpload| u.peer_pubkey[0] ^= 1,
-            |u: &mut SplitUpload| u.first_index += 1,
-            |u: &mut SplitUpload| u.shares[1][9] ^= 1,
+            |u: &mut SplitUpload| u.shares[0].0[3] ^= 1,
+            |u: &mut SplitUpload| u.shares[1].1[9] ^= 1,
         ] {
             let mut bad = up.clone();
             mutate(&mut bad);
@@ -660,8 +655,8 @@ mod tests {
         bad.secret = None;
         assert!(!bad.verify());
         let op = SigningKey::from_bytes(&[0x61; 32]);
-        let t = Ticket::sign(&op, [1; 32], [2; 32], [3; 32], 4, [5; 16]);
-        let t2 = Ticket::sign(&op, [1; 32], [2; 32], [3; 32], 4, [6; 16]);
+        let t = Ticket::sign(&op, [1; 32], [2; 32], [3; 32], [4; 32], [5; 16]);
+        let t2 = Ticket::sign(&op, [1; 32], [2; 32], [3; 32], [4; 32], [6; 16]);
         for req in [
             ExtRequest::SplitFetch(Fetch {
                 handle_id: [1; 32],
@@ -683,9 +678,9 @@ mod tests {
             ExtResponse::TicketUsed(t),
             ExtResponse::SplitStatus(SplitStatusInfo {
                 role: Role::Second,
-                next_index: 8,
+                held: 8,
                 remaining: 3,
-                served: vec![0, 2],
+                served: vec![k.slot(0), k.slot(2)],
                 conflicts: vec![DoubleServeEvidence {
                     first: t,
                     second: t2,
