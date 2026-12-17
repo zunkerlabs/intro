@@ -32,7 +32,8 @@ fn receipts() -> Value {
     let r1 = Receipt::sign(&op, SERVER_ID, hid, HOUR, 41, &sealed);
     // The same entry served to a second fetch: a second, different receipt.
     let r2 = Receipt::sign(&op, SERVER_ID, hid, HOUR, 97, &sealed);
-    let ev = DoubleServeEvidence::from_receipts(&[r1, r2]).unwrap();
+    let ev = DoubleServeEvidence::from_receipts(&[r1, r2], |_| Some(op.verifying_key().to_bytes()))
+        .unwrap();
     assert!(ev.verify(&op.verifying_key().to_bytes()));
     json!({
         "description": "Operator-signed fetch receipts (SPEC § 10): the entry digest, the signed message, the signature, the 172-byte receipt a sender keeps, the Address response, and a pair of receipts that is double-serve evidence. Seed 00..1f.",

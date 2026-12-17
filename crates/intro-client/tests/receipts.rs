@@ -239,13 +239,13 @@ async fn double_serving_is_provable() {
     let c = client(&[&op], list.clone());
     let (served, hw, failed) = c.served_everywhere(&restored, NOW_H).await;
     assert!(failed.is_empty());
-    let r = reconcile(&restored, hw, 0, &served, &chain);
+    let keys = operator_pubkeys(&list);
+    let r = reconcile(&restored, hw, 0, &served, &chain, |s| keys.get(s).copied());
     assert_eq!(r.double_served, vec![0]);
     assert_eq!(r.evidence.len(), 1);
     let (index, ev) = r.evidence[0];
     assert_eq!(index, 0);
     // Checked with nothing but the operator's key from the signed list.
-    let keys = operator_pubkeys(&list);
     assert!(ev.verify(&keys[&server_id(0)]));
     assert_eq!(ev.first.server_id, server_id(0));
     // It proves nothing against another operator.
@@ -287,10 +287,11 @@ async fn colluding_sender_leaves_it_unattributed() {
         });
     }
     let restored = IntroKeys::from_seed(&BOB_SEED).unwrap();
+    let keys = operator_pubkeys(&list);
     let (served, hw, _) = client(&[&op], list)
         .served_everywhere(&restored, NOW_H)
         .await;
-    let r = reconcile(&restored, hw, 0, &served, &chain);
+    let r = reconcile(&restored, hw, 0, &served, &chain, |s| keys.get(s).copied());
     assert_eq!(r.double_served, vec![0]);
     assert!(r.evidence.is_empty());
 }

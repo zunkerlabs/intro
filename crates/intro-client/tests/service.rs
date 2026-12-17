@@ -370,7 +370,9 @@ async fn recovery_reconciliation() {
     assert!(failed.is_empty());
     assert_eq!(hw_ops, 8);
     assert_eq!(served.len(), 5);
-    let r = reconcile(&restored, high_water([hw_ops]), 4, &served, &chain);
+    let r = reconcile(&restored, high_water([hw_ops]), 4, &served, &chain, |_| {
+        None
+    });
     assert_eq!(r.scanned, 12);
     assert_eq!(r.pending, vec![unpaid]);
     assert_eq!(r.double_served, vec![doubled]);

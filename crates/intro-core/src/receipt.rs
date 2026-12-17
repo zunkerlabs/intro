@@ -157,15 +157,25 @@ pub struct DoubleServeEvidence {
 
 impl DoubleServeEvidence {
     /// The first pair among `receipts` that names the same operator,
-    /// handle and entry digest and differs in `(hour, nonce)`, if any.
-    /// Signatures are not checked here: [`DoubleServeEvidence::verify`]
-    /// does that. SPEC § 15.
-    pub fn from_receipts(receipts: &[Receipt]) -> Option<Self> {
-        for (i, a) in receipts.iter().enumerate() {
-            for b in &receipts[i + 1..] {
+    /// handle and entry digest and differs in `(hour, nonce)`, considering
+    /// only receipts whose signature verifies under the operator's key.
+    /// `operator_key` gives the `operator_pubkey` the signed Server List
+    /// carries for a `server_id`. Checking before pairing matters: a forged
+    /// receipt in one memo must not displace a genuine pair. SPEC § 10,
+    /// § 15.
+    pub fn from_receipts(
+        receipts: &[Receipt],
+        operator_key: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
+    ) -> Option<Self> {
+        let genuine: Vec<&Receipt> = receipts
+            .iter()
+            .filter(|r| operator_key(&r.server_id).is_some_and(|k| r.verify(&k)))
+            .collect();
+        for (i, a) in genuine.iter().enumerate() {
+            for b in &genuine[i + 1..] {
                 let pair = DoubleServeEvidence {
-                    first: *a,
-                    second: *b,
+                    first: **a,
+                    second: **b,
                 };
                 if pair.same_entry() {
                     return Some(pair);
@@ -205,6 +215,9 @@ mod tests {
     }
     fn pubkey() -> [u8; 32] {
         op().verifying_key().to_bytes()
+    }
+    fn keys(_server_id: &[u8; 32]) -> Option<[u8; 32]> {
+        Some(pubkey())
     }
 
     /// A receipt verifies under the operator's key and under no other,
@@ -254,7 +267,7 @@ mod tests {
     fn double_serve_evidence() {
         let a = Receipt::sign(&op(), SID, HID, 500_000, 7, b"entry");
         let b = Receipt::sign(&op(), SID, HID, 500_000, 8, b"entry");
-        let ev = DoubleServeEvidence::from_receipts(&[a, b]).unwrap();
+        let ev = DoubleServeEvidence::from_receipts(&[a, b], keys).unwrap();
         assert!(ev.verify(&pubkey()));
         assert!(!ev.verify(
             &SigningKey::from_bytes(&[0x62; 32])
@@ -263,7 +276,7 @@ mod tests {
         ));
 
         // The same receipt twice is a replay, not a second fetch.
-        assert!(DoubleServeEvidence::from_receipts(&[a, a]).is_none());
+        assert!(DoubleServeEvidence::from_receipts(&[a, a], keys).is_none());
         let replay = DoubleServeEvidence {
             first: a,
             second: a,
@@ -271,19 +284,23 @@ mod tests {
         assert!(!replay.verify(&pubkey()));
         // Different entries, handles or operators.
         let other_entry = Receipt::sign(&op(), SID, HID, 500_000, 9, b"entry two");
-        assert!(DoubleServeEvidence::from_receipts(&[a, other_entry]).is_none());
+        assert!(DoubleServeEvidence::from_receipts(&[a, other_entry], keys).is_none());
         let other_handle = Receipt::sign(&op(), SID, [0x23; 32], 500_000, 9, b"entry");
-        assert!(DoubleServeEvidence::from_receipts(&[a, other_handle]).is_none());
+        assert!(DoubleServeEvidence::from_receipts(&[a, other_handle], keys).is_none());
         let other_op = Receipt::sign(&op(), [0x12; 32], HID, 500_000, 9, b"entry");
-        assert!(DoubleServeEvidence::from_receipts(&[a, other_op]).is_none());
-        // A forged second receipt is found as a pair but does not verify.
+        assert!(DoubleServeEvidence::from_receipts(&[a, other_op], keys).is_none());
+        // A forged second receipt is not paired at all, and a forged
+        // receipt ahead of a genuine pair does not displace it.
         let mut forged = b;
         forged.sig[5] ^= 1;
-        let ev = DoubleServeEvidence::from_receipts(&[a, forged]).unwrap();
-        assert!(!ev.verify(&pubkey()));
+        assert!(DoubleServeEvidence::from_receipts(&[a, forged], keys).is_none());
+        let ev = DoubleServeEvidence::from_receipts(&[forged, a, b], keys).unwrap();
+        assert!(ev.verify(&pubkey()));
+        // Receipts of an operator the list has no key for are ignored.
+        assert!(DoubleServeEvidence::from_receipts(&[a, b], |_| None).is_none());
         // The pair is found among unrelated receipts.
         let c = Receipt::sign(&op(), SID, HID, 500_001, 1, b"another");
-        let ev = DoubleServeEvidence::from_receipts(&[c, a, other_op, b]).unwrap();
+        let ev = DoubleServeEvidence::from_receipts(&[c, a, other_op, b], keys).unwrap();
         assert!(ev.verify(&pubkey()));
     }
 }
