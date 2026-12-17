@@ -130,7 +130,7 @@ By hand, against real onion services (drop `--insecure-loopback`, and
 ```sh
 cargo build --release
 # Operator
-target/release/intro-server --config server.toml      # listen, server_id, database, pow_bits, rate_*, operator_key
+target/release/intro-server --config server.toml      # listen, server_id, database, pow_bits, rate_*, operator_key (required)
 # Recipient
 intro-cli keygen --out bob.seed
 intro-cli handle --seed-file bob.seed                 # publish this
@@ -140,6 +140,14 @@ intro-cli refill --seed-file bob.seed --operators ops.json --maintainers maint.j
 intro-cli fetch-address --handle tintro0test:... --operators ops.json --maintainers maint.json --out addr.json
 intro-cli verify --handle tintro0test:... --address addr.json
 ```
+
+**Migrating an operator to receipts (testnet, breaking).** `operator_key`
+is now required: it signs a receipt for every fetch, and an operator
+without it refuses Fetch. Its public key must be the `operator_pubkey` in
+the signed Server List entry for the operator's `server_id`, or senders
+reject its receipts (and each such fetch burns an entry) or skip it (all-zero
+legacy key). The `Address` response grew by 64 bytes with no version
+bump, so upgrade operators and clients together. See SPEC § 10.
 
 ## Tests
 

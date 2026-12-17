@@ -623,7 +623,7 @@ async fn restore_across_two_rotations() {
     assert_eq!(idx, vec![0, 1, 2]);
     let mut channels = BTreeSet::new();
     for u in &used {
-        let r = reconcile(&u.keys, u.high_water, 4, &u.served, &db);
+        let r = reconcile(&u.keys, u.high_water, 4, &u.served, &db, |_| None);
         for ch in &r.channels {
             channels.insert((u.keys.handle_index(), ch.index));
         }

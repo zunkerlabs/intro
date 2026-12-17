@@ -413,7 +413,10 @@ memo; she SHOULD then delete it (§ 2 (d)).
 **Recipient.** For a double-served index (§ 15) the recipient takes the
 receipts out of the memos it has decrypted. Two receipts that name the same
 `server_id`, `handle_id` and `entry_digest` and differ in `(hour, nonce)`
-form `DoubleServeEvidence`. It verifies against the operator's
+form `DoubleServeEvidence`. The recipient checks each receipt's signature
+against the operator's key *before* pairing, and pairs only receipts that
+verify, so a forged receipt in one memo cannot displace a genuine pair. It
+verifies against the operator's
 `operator_pubkey` from the signed list and nothing else: no database, no
 wallet state and no word from the recipient. Presenting it reveals the
 `handle_id` to whoever checks it, so the recipient chooses whether to
@@ -423,6 +426,26 @@ report.
 operator served*, so the same receipt format applies to each operator's
 share unchanged. v0's Fetch is the only request that returns a receipt in
 this version; adding one to `Share1` and `Share2` is a follow-up.
+
+**Migration (testnet v0, breaking).** Receipts change v0 without a version
+bump, because there is no deployed v0 to stay compatible with. An operator
+that was running without receipts MUST:
+
+- set `operator_key` (the 64-hex Ed25519 seed) in its configuration. It is
+  now **required**: an operator without it refuses every Fetch with
+  `Internal` (10), before consuming the proof of work or an entry;
+- make sure the list's `operator_pubkey` for its `server_id` is the public
+  key of that seed. The server cannot see the list and so cannot check this.
+  If they differ, the operator signs and consumes an entry, and the sender
+  rejects the receipt and fails over, so each such fetch burns an entry.
+  Operators whose list entry has the all-zero `operator_pubkey` (a legacy
+  entry) are skipped by senders.
+
+The `Address` response grew by 64 bytes (`0x11 ‖ sealed ‖ receipt_sig`)
+with no version bump, so an old client and a new operator, or the reverse,
+do not interoperate. Upgrade operators and clients together. A database
+written before this version needs no manual step (§ 10 above covers the
+digests of entries already served).
 
 **What receipts do not solve.**
 
@@ -569,9 +592,13 @@ That is future work (§ 16).
 the operator and shows that a sender fetched an address of this handle at
 this hour. It names no index and no `ek`, and it never appears on chain.
 The sender holds it until it has been delivered in the first-contact memo,
-and SHOULD then delete it (§ 2 (d)). The recipient holds receipts only for
-double-served indices, and gains from them nothing beyond what the entry
-already says.
+and SHOULD then delete it (§ 2 (d)). The recipient, however, learns two
+things per sender from the receipt in its memo: **which operator served
+that sender** and **the hour of the fetch**, which can be correlated with
+the height of the first-contact transaction. A recipient that keeps
+receipts for every first contact (the CLI does) keeps that information for
+all of them, not only for double-served indices. Beyond that the receipt
+says nothing the entry does not already say.
 
 **If the handle is public**, an operator can open every entry it serves,
 learn `ek`, and look up `tag_0` in the first-contact DB. It then learns,

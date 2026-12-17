@@ -518,7 +518,9 @@ async fn run(cli: Cli) -> Res<()> {
             let file: DbFile = serde_json::from_str(&read_text(&db).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
             let hw = high_water([hw_ops, local]);
-            let r = reconcile(&k, hw, gap, &served, &file);
+            let r = reconcile(&k, hw, gap, &served, &file, |sid| {
+                c.operator_key(sid).copied()
+            });
             println!(
                 "scanned {} indices (high-water {hw} + gap {gap})",
                 r.scanned
@@ -539,24 +541,19 @@ async fn run(cli: Cli) -> Res<()> {
                 r.unreported
             );
             println!("operators report {} served indices", served.len());
+            // `reconcile` pairs only receipts that verify under the operator's
+            // key from the signed list, so evidence here is verified.
             for (index, ev) in &r.evidence {
-                let ok = c
-                    .operator_key(&ev.first.server_id)
-                    .is_some_and(|key| ev.verify(key));
                 println!(
-                    "double-serving evidence for index {index}: operator {} {}",
-                    short(&ev.first.server_id),
-                    if ok {
-                        "VERIFIED (two receipts for one entry, checked against the signed list)"
-                    } else {
-                        "NOT verified (key missing from the list, or a receipt is invalid)"
-                    }
+                    "double-serving evidence for index {index}: operator {} VERIFIED \
+                     (two receipts for one entry, checked against the signed list)",
+                    short(&ev.first.server_id)
                 );
             }
             for i in &r.double_served {
                 if !r.evidence.iter().any(|(j, _)| j == i) {
                     println!(
-                        "index {i} is double-served but unattributed: fewer than two receipts"
+                        "index {i} is double-served but unattributed: fewer than two valid receipts"
                     );
                 }
             }

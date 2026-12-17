@@ -14,7 +14,7 @@ pub mod limiter;
 pub mod server;
 pub mod store;
 
-pub use config::Config;
+pub use config::{Config, SecretSeed};
 pub use server::Server;
 pub use store::Store;
 pub use zunker_server::{Clock, ManualClock, SystemClock};

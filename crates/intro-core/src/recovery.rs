@@ -67,11 +67,12 @@ pub struct Reconciliation {
     /// Two or more hits under one `tag_0`.
     pub double_served: Vec<u32>,
     /// For a double-served index, two receipts of one operator for one
-    /// entry, when the memos carried them. Check each with
-    /// [`DoubleServeEvidence::verify`] against the operator's key from the
-    /// signed list. A double-served index without a pair here is
-    /// unattributed: a sender left its receipt out, perhaps in collusion
-    /// with the operator (SPEC § 10).
+    /// entry, when the memos carried them. Only receipts that verify under
+    /// the operator's key from the signed list are paired, so a forged
+    /// receipt cannot displace a genuine pair. A double-served index
+    /// without a pair here is unattributed: a sender left its receipt out,
+    /// perhaps in collusion with the operator, or too few receipts verify
+    /// (SPEC § 10).
     pub evidence: Vec<(u32, DoubleServeEvidence)>,
     /// Hit, but not reported as served by any operator.
     pub unreported: Vec<u32>,
@@ -87,13 +88,17 @@ pub fn high_water(sources: impl IntoIterator<Item = u32>) -> u32 {
 }
 
 /// Reconciles indices `0..high_water + gap` with first-contact lookups and
-/// the union of indices operators report as served. SPEC § Recovery.
+/// the union of indices operators report as served. `operator_key` gives
+/// the `operator_pubkey` the signed Server List carries for a `server_id`;
+/// only receipts that verify under it count towards evidence. SPEC §
+/// Recovery.
 pub fn reconcile(
     keys: &IntroKeys,
     high_water: u32,
     gap: u32,
     served: &BTreeSet<u32>,
     db: &impl FirstContactDb,
+    operator_key: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
 ) -> Reconciliation {
     let mut out = Reconciliation::default();
     let end = high_water.saturating_add(gap);
@@ -109,7 +114,7 @@ pub fn reconcile(
         if hits.len() > 1 {
             out.double_served.push(i);
             let receipts: Vec<Receipt> = hits.iter().filter_map(|h| h.receipt).collect();
-            if let Some(ev) = DoubleServeEvidence::from_receipts(&receipts) {
+            if let Some(ev) = DoubleServeEvidence::from_receipts(&receipts, &operator_key) {
                 out.evidence.push((i, ev));
             }
         }
@@ -165,7 +170,7 @@ mod tests {
             }
         }
         let served: BTreeSet<u32> = [0, 1, 2, 3].into();
-        let r = reconcile(&bob, high_water([4, 3]), 3, &served, &db);
+        let r = reconcile(&bob, high_water([4, 3]), 3, &served, &db, |_| None);
         assert_eq!(r.scanned, 7);
         assert_eq!(r.pending, vec![2]);
         assert_eq!(r.double_served, vec![3]);
@@ -176,7 +181,7 @@ mod tests {
         assert_eq!(*r.channels[2].shared_secret, secrets[&(3, 0)]);
         assert_eq!(*r.channels[3].shared_secret, secrets[&(3, 1)]);
         // Without the gap, index 6 would be missed.
-        let r = reconcile(&bob, 4, 0, &served, &db);
+        let r = reconcile(&bob, 4, 0, &served, &db, |_| None);
         assert!(!r.channels.iter().any(|c| c.index == 6));
     }
     /// A double-served index yields signed evidence when the memos carry the
@@ -190,6 +195,7 @@ mod tests {
         let op = SigningKey::from_bytes(&[0x61; 32]);
         let op_pub = op.verifying_key().to_bytes();
         let sid = [0x11; 32];
+        let key = |s: &[u8; 32]| (*s == sid).then_some(op_pub);
         let sealed = bob.sealed_entry(3, 500_100);
         let mut rng = StdRng::seed_from_u64(9);
         let mut db = Db::default();
@@ -206,7 +212,7 @@ mod tests {
         add(&mut db, 1, true);
         add(&mut db, 2, true);
         let served: BTreeSet<u32> = [3].into();
-        let r = reconcile(&bob, 4, 0, &served, &db);
+        let r = reconcile(&bob, 4, 0, &served, &db, key);
         assert_eq!(r.double_served, vec![3]);
         assert_eq!(r.evidence.len(), 1);
         assert_eq!(r.evidence[0].0, 3);
@@ -214,7 +220,7 @@ mod tests {
 
         // Three senders, one of which kept quiet: the other two still prove it.
         add(&mut db, 3, false);
-        let r = reconcile(&bob, 4, 0, &served, &db);
+        let r = reconcile(&bob, 4, 0, &served, &db, key);
         assert_eq!(r.evidence.len(), 1);
         assert!(r.evidence[0].1.verify(&op_pub));
 
@@ -230,7 +236,62 @@ mod tests {
                 receipt: with.then(|| Receipt::sign(&op, sid, hid, 500_000, n, &sealed)),
             });
         }
-        let r = reconcile(&bob, 4, 0, &served, &db2);
+        let r = reconcile(&bob, 4, 0, &served, &db2, key);
+        assert_eq!(r.double_served, vec![3]);
+        assert!(r.evidence.is_empty());
+    }
+
+    /// A forged receipt in one memo, ahead of a genuine pair, neither
+    /// displaces the pair nor becomes evidence itself.
+    #[test]
+    fn forged_receipt_does_not_hide_genuine_evidence() {
+        use crate::receipt::Receipt;
+        use ed25519_dalek::SigningKey;
+        let bob = IntroKeys::from_seed(&[5u8; 32]).unwrap();
+        let hid = bob.handle().id();
+        let op = SigningKey::from_bytes(&[0x61; 32]);
+        let op_pub = op.verifying_key().to_bytes();
+        let sid = [0x11; 32];
+        let key = |s: &[u8; 32]| (*s == sid).then_some(op_pub);
+        let sealed = bob.sealed_entry(3, 500_100);
+        let mut forged = Receipt::sign(&op, sid, hid, 500_000, 1, &sealed);
+        forged.sig[7] ^= 1;
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut db = Db::default();
+        // The forged receipt is the first hit; the genuine pair follows.
+        for r in [
+            forged,
+            Receipt::sign(&op, sid, hid, 500_000, 2, &sealed),
+            Receipt::sign(&op, sid, hid, 500_000, 3, &sealed),
+        ] {
+            let fc = first_contact(&bob.address(3).ek, &mut rng).unwrap();
+            db.0.entry(fc.tag0).or_default().push(FirstContact {
+                c: fc.c,
+                memo: vec![],
+                height: 10,
+                receipt: Some(r),
+            });
+        }
+        let served: BTreeSet<u32> = [3].into();
+        let r = reconcile(&bob, 4, 0, &served, &db, key);
+        assert_eq!(r.double_served, vec![3]);
+        assert_eq!(r.evidence.len(), 1);
+        let ev = r.evidence[0].1;
+        assert!(ev.verify(&op_pub));
+        assert_eq!((ev.first.nonce, ev.second.nonce), (2, 3));
+
+        // With the forged receipt and only one genuine one: unattributed.
+        let mut db2 = Db::default();
+        for r in [forged, Receipt::sign(&op, sid, hid, 500_000, 2, &sealed)] {
+            let fc = first_contact(&bob.address(3).ek, &mut rng).unwrap();
+            db2.0.entry(fc.tag0).or_default().push(FirstContact {
+                c: fc.c,
+                memo: vec![],
+                height: 10,
+                receipt: Some(r),
+            });
+        }
+        let r = reconcile(&bob, 4, 0, &served, &db2, key);
         assert_eq!(r.double_served, vec![3]);
         assert!(r.evidence.is_empty());
     }
